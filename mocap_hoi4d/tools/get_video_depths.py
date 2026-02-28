@@ -21,7 +21,7 @@ class MoGe2Inference:
         self.model.eval()  # Make sure in eval mode.
         self.threshold = threshold
 
-    def process_image(self, img: torch.Tensor):
+    def process_image(self, img: torch.Tensor, fov_x: float | None = None):
         # We expect the image to be RGB already
         assert img.ndim == 3 and img.shape[-1] == 3, f"Input img must be (H, W, 3), but {img.shape} is found."
         H, W, _ = img.shape
@@ -33,22 +33,27 @@ class MoGe2Inference:
         img = img.to(self.device)
 
         # Infer w/ MoGe2
-        data = self.model.infer(img)
+        data = self.model.infer(img, fov_x=fov_x)
 
         # clean depth map.
         depth, mask = data['depth'].cpu().numpy(), data['mask'].cpu().numpy()
         mask_cleaned = mask & ~utils3d.np.depth_map_edge(depth, rtol=self.threshold)
         data["mask_cleaned"] = torch.from_numpy(mask_cleaned).to(torch.bool)
 
-        # get intrinsics
-        intrinsics = denormalize_f(data["intrinsics"].cpu().numpy(), H, W)
+        # Get fov_x, fov_y in degerees.
+        _fov_x, _fov_y = utils3d.np.intrinsics_to_fov(data["intrinsics"].cpu().numpy())
+        _fov_x, _fov_y = np.rad2deg(_fov_x), np.rad2deg(_fov_y)
+        data["fov_x"] = torch.tensor(_fov_x, dtype=torch.float32)
+        data["fov_y"] = torch.tensor(_fov_y, dtype=torch.float32)
 
+        # De-normalize intrinsics
+        intrinsics = denormalize_f(data["intrinsics"].cpu().numpy(), H, W)
         # override hfov with v_focal
         v_focal = intrinsics[1, 1]
         intrinsics[0, 0] = v_focal
+        data["intrinsics_denormalized"] = intrinsics
 
         data["input_image"] = img.permute(1, 2, 0)  # (3, H, W) -> (H, W, 3)
-        data["intrinsics_denormalized"] = intrinsics
         return data
 
     def save_points_as_ply(self, data: dict, ply_path: str):
@@ -59,7 +64,7 @@ class MoGe2Inference:
             mask=data["mask_cleaned"],
         )
 
-    def get_video_depths(self, video_path: str, output_dir: str, progress: bool = True):
+    def get_video_depths(self, video_path: str, output_dir: str, progress: bool = True, consistent_fov: bool = True):
         os.makedirs(output_dir, exist_ok=True)
 
         # Create a video reader.
@@ -69,6 +74,7 @@ class MoGe2Inference:
         iframe = 0
         frame_count = int(reader.get(cv2.CAP_PROP_FRAME_COUNT))
         pbar = tqdm(total=frame_count, desc="[moge2] processing video") if progress else None
+        fov_x = None
 
         # Process each frame in the video.
         while True:
@@ -78,7 +84,13 @@ class MoGe2Inference:
             img = torch.tensor(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
             # Process the image.
-            data = self.process_image(img)
+            data = self.process_image(img, fov_x=fov_x)
+
+            # When using consistent_fov, we use the fov_x from the first frame for all subsequent frames.
+            # This is based on the assumption that the camera intrinsics do not change throughout the video.
+            # If fov_x is None (i.e., this is the first frame), we set it to the fov_x obtained from the intrinsics.
+            if consistent_fov and fov_x is None:
+                fov_x = data["fov_x"].item()
 
             # Save the results.
             out_npz = os.path.join(output_dir, f"frame_{iframe:06d}.npz")
@@ -87,6 +99,7 @@ class MoGe2Inference:
             # Next frame.
             iframe += 1
             if pbar is not None:
+                pbar.set_description(f"fov_x: {data['fov_x'].item()}")
                 pbar.update(1)
 
         if pbar is not None:

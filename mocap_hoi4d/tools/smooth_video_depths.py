@@ -97,6 +97,15 @@ def _merge_with_mask_cleaned(mask: np.ndarray, mask_cleaned: np.ndarray) -> np.n
     return (mask > 0).astype(np.uint8) * cleaned
 
 
+def _convert_depth_to_mesh_coords(points: np.ndarray, disable_flip: bool = False) -> np.ndarray:
+    if disable_flip:
+        return points
+    converted = points.copy()
+    converted[..., 1] *= -1.0
+    converted[..., 2] *= -1.0
+    return converted
+
+
 def smooth_video_depths(
     input_dir: str,
     mask_dirs: list[str],
@@ -127,6 +136,7 @@ def smooth_video_depths(
         # mask = _merge_with_mask_cleaned(mask, data["mask_cleaned"])
         # smoothed_points, prev_stat, delta = _smooth_depth_with_delta(prev_stat, points, mask, alpha_mask)
         smoothed_points, prev_stat, delta = points, None, None
+        smoothed_points = _convert_depth_to_mesh_coords(smoothed_points)
 
         # Save masked smooth points into ply.
         mask = _load_union_mask(mask_dirs, frame_idx, points.shape[:2])  # Don't erode for visualization
@@ -138,9 +148,9 @@ def smooth_video_depths(
             mask=mask.astype(bool),
         )
 
-        data["points"] = smoothed_points
-        out_path = os.path.join(output_dir, os.path.basename(depth_path))
-        np.savez_compressed(out_path, **data)
+        # data["points"] = smoothed_points
+        # out_path = os.path.join(output_dir, os.path.basename(depth_path))
+        # np.savez_compressed(out_path, **data)
 
         if delta is None:
             pbar.set_description(f"frame {frame_idx:06d} delta=nan")

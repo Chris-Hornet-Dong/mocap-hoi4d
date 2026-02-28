@@ -1,6 +1,6 @@
 .vscode/
-assets/
-outputs/
+assets
+outputs
 tmp*
 *.mp4
 *.png
