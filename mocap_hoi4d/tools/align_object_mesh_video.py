@@ -8,6 +8,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 import trimesh
 from trimesh.transformations import quaternion_from_matrix
 from tqdm import tqdm
@@ -56,6 +57,62 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--preview-fps", type=int, default=30, help="FPS of overlay preview mp4")
     parser.add_argument("--no-preview-mp4", action="store_true", help="Skip ffmpeg mp4 export")
+    parser.add_argument(
+        "--dr-iters",
+        type=int,
+        default=40,
+        help="Differentiable refinement iterations per frame (0 to disable).",
+    )
+    parser.add_argument("--dr-lr", type=float, default=0.02, help="Learning rate for differentiable refinement.")
+    parser.add_argument("--dr-icp-weight", type=float, default=1.0, help="Weight for ICP loss term.")
+    parser.add_argument("--dr-mask-weight", type=float, default=2.0, help="Weight for silhouette image loss term.")
+    parser.add_argument(
+        "--dr-scale-prior-weight",
+        type=float,
+        default=5.0,
+        help="Weight for first-frame scale prior during differentiable refinement.",
+    )
+    parser.add_argument(
+        "--dr-scale-range-ratio",
+        type=float,
+        default=0.2,
+        help="Allowed relative scale deviation around first-frame geometric estimate during DR (e.g. 0.2 => +/-20%).",
+    )
+    parser.add_argument(
+        "--dr-max-target-points",
+        type=int,
+        default=4000,
+        help="Max target points used in differentiable ICP loss.",
+    )
+    parser.add_argument(
+        "--dr-max-source-points",
+        type=int,
+        default=3000,
+        help="Max source mesh points used in differentiable ICP loss.",
+    )
+    parser.add_argument(
+        "--optimize-scale-first-frame",
+        action="store_true",
+        help="Optimize a global mesh scale on the first valid frame and reuse it for all frames.",
+    )
+    parser.add_argument(
+        "--initial-scale",
+        type=float,
+        default=1.0,
+        help="Initial depth-to-mesh scale used before first-frame optimization.",
+    )
+    parser.add_argument(
+        "--min-scale",
+        type=float,
+        default=0.3,
+        help="Minimum allowed global scale during first-frame optimization.",
+    )
+    parser.add_argument(
+        "--max-scale",
+        type=float,
+        default=3.0,
+        help="Maximum allowed global scale during first-frame optimization.",
+    )
     parser.add_argument(
         "--no-posed-meshes",
         action="store_true",
@@ -321,6 +378,191 @@ def _convert_mesh_to_depth_coords(points: np.ndarray, disable_flip: bool) -> np.
     return converted
 
 
+def _sample_tensor_points(points: torch.Tensor, max_points: int) -> torch.Tensor:
+    if points.shape[0] <= max_points:
+        return points
+    idx = torch.randperm(points.shape[0], device=points.device)[:max_points]
+    return points[idx]
+
+
+def _refine_pose_with_diff_render(
+    mesh_vertices_np: np.ndarray,
+    mesh_faces_np: np.ndarray,
+    source_points_np: np.ndarray,
+    target_points_np: np.ndarray,
+    intrinsics_np: np.ndarray,
+    target_mask_np: np.ndarray | None,
+    init_r_np: np.ndarray,
+    init_t_np: np.ndarray,
+    init_scale: float,
+    optimize_scale: bool,
+    min_scale: float,
+    max_scale: float,
+    disable_mesh_yz_flip: bool,
+    iters: int,
+    lr: float,
+    icp_weight: float,
+    mask_weight: float,
+    dr_scale_prior_weight: float,
+    dr_scale_range_ratio: float,
+    dr_max_target_points: int,
+    dr_max_source_points: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    if iters <= 0:
+        return init_r_np, init_t_np, init_scale
+
+    try:
+        from pytorch3d.ops import knn_points
+        from pytorch3d.renderer import (
+            BlendParams,
+            MeshRasterizer,
+            MeshRenderer,
+            PerspectiveCameras,
+            RasterizationSettings,
+            SoftSilhouetteShader,
+        )
+        from pytorch3d.structures import Meshes
+        from pytorch3d.transforms import axis_angle_to_matrix
+    except Exception as exc:
+        raise RuntimeError(
+            "Differentiable rendering requested but PyTorch3D is unavailable. "
+            "Install PyTorch3D or set --dr-iters 0."
+        ) from exc
+
+    if target_points_np.shape[0] < 20:
+        return init_r_np, init_t_np, init_scale
+
+    if target_mask_np is None or not target_mask_np.any():
+        return init_r_np, init_t_np, init_scale
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float32
+
+    mesh_vertices = torch.tensor(mesh_vertices_np, device=device, dtype=dtype)
+    mesh_faces = torch.tensor(mesh_faces_np.astype(np.int64), device=device)
+    source_points = torch.tensor(source_points_np, device=device, dtype=dtype)
+    target_points = torch.tensor(target_points_np, device=device, dtype=dtype)
+
+    target_points = _sample_tensor_points(target_points, dr_max_target_points)
+    source_points = _sample_tensor_points(source_points, dr_max_source_points)
+
+    init_r = torch.tensor(init_r_np, device=device, dtype=dtype)
+    init_t = torch.tensor(init_t_np, device=device, dtype=dtype)
+    init_scale_float = max(float(init_scale), 1e-6)
+    init_log_scale = float(np.log(init_scale_float))
+
+    delta_axis = torch.zeros(1, 3, device=device, dtype=dtype, requires_grad=True)
+    delta_t = torch.zeros(1, 3, device=device, dtype=dtype, requires_grad=True)
+    log_scale = torch.tensor(
+        [np.log(max(float(init_scale), 1e-6))],
+        device=device,
+        dtype=dtype,
+        requires_grad=optimize_scale,
+    )
+    optim_params = [delta_axis, delta_t]
+    if optimize_scale:
+        optim_params.append(log_scale)
+    optimizer = torch.optim.Adam(optim_params, lr=lr)
+
+    if optimize_scale:
+        local_min_scale = max(min_scale, init_scale_float * (1.0 - dr_scale_range_ratio))
+        local_max_scale = min(max_scale, init_scale_float * (1.0 + dr_scale_range_ratio))
+    else:
+        local_min_scale = min_scale
+        local_max_scale = max_scale
+
+    h, w = target_mask_np.shape
+    fx, fy = float(intrinsics_np[0, 0]), float(intrinsics_np[1, 1])
+    cx, cy = float(intrinsics_np[0, 2]), float(intrinsics_np[1, 2])
+
+    cameras = PerspectiveCameras(
+        focal_length=torch.tensor([[fx, fy]], device=device, dtype=dtype),
+        principal_point=torch.tensor([[cx, cy]], device=device, dtype=dtype),
+        in_ndc=False,
+        image_size=torch.tensor([[h, w]], device=device),
+        R=torch.eye(3, device=device, dtype=dtype).unsqueeze(0),
+        T=torch.zeros(1, 3, device=device, dtype=dtype),
+        device=device,
+    )
+    raster_settings = RasterizationSettings(
+        image_size=(h, w),
+        blur_radius=1e-5,
+        faces_per_pixel=30,
+        bin_size=0,
+    )
+    renderer = MeshRenderer(
+        rasterizer=MeshRasterizer(cameras=cameras, raster_settings=raster_settings),
+        shader=SoftSilhouetteShader(blend_params=BlendParams(sigma=1e-4, gamma=1e-4)),
+    )
+
+    target_mask = torch.tensor(target_mask_np.astype(np.float32), device=device, dtype=dtype)
+
+    for _ in range(iters):
+        optimizer.zero_grad()
+
+        d_r = axis_angle_to_matrix(delta_axis)[0]
+        r_cur = d_r @ init_r
+        t_cur = init_t + delta_t[0]
+        scale_cur = torch.exp(log_scale)[0]
+        if optimize_scale:
+            scale_cur = torch.clamp(scale_cur, min=local_min_scale, max=local_max_scale)
+
+        transformed_source = (source_points * scale_cur) @ r_cur.T + t_cur[None, :]
+        dists = knn_points(
+            transformed_source.unsqueeze(0),
+            target_points.unsqueeze(0),
+            K=1,
+        ).dists
+        icp_loss = torch.sqrt(dists + 1e-12).mean()
+
+        posed_vertices = (mesh_vertices * scale_cur) @ r_cur.T + t_cur[None, :]
+        if not disable_mesh_yz_flip:
+            posed_vertices = posed_vertices.clone()
+            posed_vertices[:, 1] = -posed_vertices[:, 1]
+            posed_vertices[:, 2] = -posed_vertices[:, 2]
+
+        mesh_batch = Meshes(verts=[posed_vertices], faces=[mesh_faces])
+        silhouette = renderer(mesh_batch)[0, ..., 3]
+        mask_loss = torch.nn.functional.l1_loss(silhouette, target_mask)
+
+        total_loss = icp_weight * icp_loss + mask_weight * mask_loss
+        if optimize_scale and dr_scale_prior_weight > 0:
+            scale_prior_loss = (log_scale[0] - init_log_scale) ** 2
+            total_loss = total_loss + dr_scale_prior_weight * scale_prior_loss
+        total_loss.backward()
+        optimizer.step()
+
+    with torch.no_grad():
+        d_r = axis_angle_to_matrix(delta_axis)[0]
+        r_final = d_r @ init_r
+        t_final = init_t + delta_t[0]
+        scale_final = torch.exp(log_scale)[0]
+        if optimize_scale:
+            scale_final = torch.clamp(scale_final, min=local_min_scale, max=local_max_scale)
+
+    return (
+        r_final.detach().cpu().numpy().astype(np.float64),
+        t_final.detach().cpu().numpy().astype(np.float64),
+        float(scale_final.detach().cpu().item()),
+    )
+
+
+def _estimate_first_frame_scale(source_points: np.ndarray, target_points: np.ndarray, init_scale: float) -> float:
+    if source_points.shape[0] < 20 or target_points.shape[0] < 20:
+        return float(init_scale)
+
+    src_centered = source_points - source_points.mean(axis=0, keepdims=True)
+    tgt_centered = target_points - target_points.mean(axis=0, keepdims=True)
+    src_norm = np.linalg.norm(src_centered, axis=1)
+    tgt_norm = np.linalg.norm(tgt_centered, axis=1)
+
+    src_med = float(np.median(src_norm))
+    tgt_med = float(np.median(tgt_norm))
+    if src_med <= 1e-8:
+        return float(init_scale)
+    return tgt_med / src_med
+
+
 def _export_preview_video(preview_dir: Path, output_mp4: Path, fps: int) -> None:
     cmd = [
         "ffmpeg",
@@ -376,6 +618,7 @@ def main() -> None:
         sampled_points = sampled_points[0]
     source_points = np.asarray(sampled_points, dtype=np.float64)
     mesh_vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    mesh_faces = np.asarray(mesh.faces, dtype=np.int32)
     mesh_edges = _build_edges(np.asarray(mesh.faces, dtype=np.int32), args.edge_sample)
     posed_meshes_dir = output_dir / "posed_meshes"
 
@@ -389,6 +632,7 @@ def main() -> None:
     r_prev = np.eye(3, dtype=np.float64)
     t_prev = np.zeros(3, dtype=np.float64)
     have_pose = False
+    depth_to_mesh_scale = float(args.initial_scale)
 
     for seq_idx, depth_path in enumerate(tqdm(depth_paths, desc="aligning mesh")):
         frame_idx = _parse_frame_idx(depth_path)
@@ -409,6 +653,12 @@ def main() -> None:
         if target_points.size > 0:
             target_points = _sample_points(target_points, args.target_max_points, rng)
 
+        if args.optimize_scale_first_frame and not have_pose and target_points.shape[0] >= 50:
+            estimated_scale = _estimate_first_frame_scale(source_points, target_points, depth_to_mesh_scale)
+            depth_to_mesh_scale = float(np.clip(estimated_scale, args.min_scale, args.max_scale))
+
+        source_points_scaled = source_points * depth_to_mesh_scale
+
         r_cur = r_prev.copy() if have_pose else np.eye(3, dtype=np.float64)
         t_cur = t_prev.copy() if have_pose else np.zeros(3, dtype=np.float64)
         rmse = np.inf
@@ -420,9 +670,9 @@ def main() -> None:
             if have_pose:
                 init_t = t_prev
             else:
-                init_t = target_points.mean(axis=0) - (source_points @ init_r.T).mean(axis=0)
+                init_t = target_points.mean(axis=0) - (source_points_scaled @ init_r.T).mean(axis=0)
             r_cur, t_cur, rmse, inlier_count = _icp_rigid(
-                source_points,
+                source_points_scaled,
                 target_points,
                 init_r,
                 init_t,
@@ -432,6 +682,31 @@ def main() -> None:
             if inlier_count < 20 or not np.isfinite(rmse):
                 ok = False
             else:
+                if mask is not None and args.dr_iters > 0:
+                    r_cur, t_cur, depth_to_mesh_scale = _refine_pose_with_diff_render(
+                        mesh_vertices_np=mesh_vertices,
+                        mesh_faces_np=mesh_faces,
+                        source_points_np=source_points,
+                        target_points_np=target_points,
+                        intrinsics_np=intrinsics,
+                        target_mask_np=mask,
+                        init_r_np=r_cur,
+                        init_t_np=t_cur,
+                        init_scale=depth_to_mesh_scale,
+                        optimize_scale=(args.optimize_scale_first_frame and not have_pose),
+                        min_scale=args.min_scale,
+                        max_scale=args.max_scale,
+                        disable_mesh_yz_flip=args.disable_mesh_yz_flip,
+                        iters=args.dr_iters,
+                        lr=args.dr_lr,
+                        icp_weight=args.dr_icp_weight,
+                        mask_weight=args.dr_mask_weight,
+                        dr_scale_prior_weight=args.dr_scale_prior_weight,
+                        dr_scale_range_ratio=args.dr_scale_range_ratio,
+                        dr_max_target_points=args.dr_max_target_points,
+                        dr_max_source_points=args.dr_max_source_points,
+                    )
+
                 r_prev = r_cur
                 t_prev = t_cur
                 have_pose = True
@@ -458,7 +733,7 @@ def main() -> None:
         if frame_path is not None:
             frame_bgr = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
             if frame_bgr is not None:
-                posed_vertices_mesh = (mesh_vertices @ r_cur.T) + t_cur[None, :]
+                posed_vertices_mesh = ((mesh_vertices * depth_to_mesh_scale) @ r_cur.T) + t_cur[None, :]
                 posed_vertices_depth = _convert_mesh_to_depth_coords(posed_vertices_mesh, args.disable_mesh_yz_flip)
                 overlay = _draw_mesh_overlay(
                     frame_bgr,
@@ -470,7 +745,11 @@ def main() -> None:
                 )
                 cv2.putText(
                     overlay,
-                    f"frame={frame_idx:06d} inliers={inlier_count} rmse={rmse:.4f}" if np.isfinite(rmse) else f"frame={frame_idx:06d} invalid",
+                    (
+                        f"frame={frame_idx:06d} inliers={inlier_count} rmse={rmse:.4f} scale={depth_to_mesh_scale:.4f}"
+                        if np.isfinite(rmse)
+                        else f"frame={frame_idx:06d} invalid scale={depth_to_mesh_scale:.4f}"
+                    ),
                     (10, 28),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
@@ -481,7 +760,7 @@ def main() -> None:
                 cv2.imwrite(str(preview_dir / f"frame_{seq_idx:06d}.png"), overlay)
 
         if not args.no_posed_meshes:
-            posed_vertices = (mesh_vertices @ r_cur.T) + t_cur[None, :]
+            posed_vertices = ((mesh_vertices * depth_to_mesh_scale) @ r_cur.T) + t_cur[None, :]
             _export_posed_mesh(
                 mesh,
                 posed_vertices,
@@ -489,6 +768,8 @@ def main() -> None:
             )
 
     pose_npz_path = output_dir / "object_poses.npz"
+    mesh_to_depth_scale = float(depth_to_mesh_scale)
+    depth_to_mesh_scale = float(1.0 / max(mesh_to_depth_scale, 1e-8))
     np.savez_compressed(
         pose_npz_path,
         frame_indices=np.asarray(frame_indices, dtype=np.int32),
@@ -497,6 +778,10 @@ def main() -> None:
         valid=np.asarray(valids, dtype=bool),
         rmse=np.asarray(rmses, dtype=np.float32),
         inlier_count=np.asarray(inliers_list, dtype=np.int32),
+        depth_to_mesh_scale=np.asarray(depth_to_mesh_scale, dtype=np.float32),
+        mesh_to_depth_scale=np.asarray(mesh_to_depth_scale, dtype=np.float32),
+        scale_per_frame=np.full(len(frame_indices), depth_to_mesh_scale, dtype=np.float32),
+        scale_per_frame_mesh_to_depth=np.full(len(frame_indices), mesh_to_depth_scale, dtype=np.float32),
     )
 
     print(f"Saved poses to: {pose_npz_path}")
