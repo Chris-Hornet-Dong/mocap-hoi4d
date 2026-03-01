@@ -24,6 +24,11 @@ DEBUG_LEVEL="0"
 SCENE_NAME="scene_from_video"
 VIS_FPS="30"
 VIS_MODE="bbox"
+SMOOTH_POSES="0"
+SMOOTH_METHOD="centered"
+SMOOTH_WINDOW_SIZE="7"
+SMOOTH_ALPHA_TRANS="0.8"
+SMOOTH_ALPHA_ROT="0.85"
 
 usage() {
   cat <<'EOF'
@@ -56,6 +61,11 @@ Optional:
   --debug               FoundationPose debug level (default: 0; headless-safe)
   --vis-mode            Visualization mode: bbox (fast) or rendered (slower) (default: bbox)
   --vis-fps             FPS for exported overlay mp4 (default: 30)
+  --smooth-poses        Enable post-process pose smoothing before visualization
+  --smooth-method       Smoothing method: centered (no-lag) or ema (default: centered)
+  --smooth-window-size  Odd window size for centered smoothing (default: 7)
+  --smooth-alpha-trans  Translation EMA alpha in [0,1], higher is smoother (default: 0.8)
+  --smooth-alpha-rot    Rotation EMA alpha in [0,1], higher is smoother (default: 0.85)
 
 Example:
   bash mocap_hoi4d/tools/foundationpose/run_video_pose.sh \
@@ -101,6 +111,16 @@ while [[ $# -gt 0 ]]; do
       VIS_MODE="$2"; shift 2 ;;
     --vis-fps)
       VIS_FPS="$2"; shift 2 ;;
+    --smooth-poses)
+      SMOOTH_POSES="1"; shift 1 ;;
+    --smooth-method)
+      SMOOTH_METHOD="$2"; shift 2 ;;
+    --smooth-window-size)
+      SMOOTH_WINDOW_SIZE="$2"; shift 2 ;;
+    --smooth-alpha-trans)
+      SMOOTH_ALPHA_TRANS="$2"; shift 2 ;;
+    --smooth-alpha-rot)
+      SMOOTH_ALPHA_ROT="$2"; shift 2 ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -207,10 +227,22 @@ python run_demo.py \
   --debug '$DEBUG_LEVEL' \
   --debug_dir '$OUTPUT_DIR/debug'
 
+POSE_DIR_FOR_VIS='$OUTPUT_DIR/debug/ob_in_cam'
+if [[ '$SMOOTH_POSES' == '1' ]]; then
+  python '$MOCAP_HOI4D_DIR/tools/foundationpose/smooth_pose_sequence.py' \
+    --input-dir '$OUTPUT_DIR/debug/ob_in_cam' \
+    --output-dir '$OUTPUT_DIR/debug/ob_in_cam_smoothed' \
+    --method '$SMOOTH_METHOD' \
+    --window-size '$SMOOTH_WINDOW_SIZE' \
+    --alpha-trans '$SMOOTH_ALPHA_TRANS' \
+    --alpha-rot '$SMOOTH_ALPHA_ROT'
+  POSE_DIR_FOR_VIS='$OUTPUT_DIR/debug/ob_in_cam_smoothed'
+fi
+
 python '$MOCAP_HOI4D_DIR/tools/foundationpose/render_pose_track_vis.py' \
   --mesh-file '$MESH_FILE' \
   --scene-dir '$OUTPUT_DIR/$SCENE_NAME' \
-  --pose-dir '$OUTPUT_DIR/debug/ob_in_cam' \
+  --pose-dir "$POSE_DIR_FOR_VIS" \
   --output-dir '$OUTPUT_DIR/debug/track_vis' \
   --vis-mode '$VIS_MODE' \
   --fps '$VIS_FPS'
