@@ -29,6 +29,10 @@ SMOOTH_METHOD="centered"
 SMOOTH_WINDOW_SIZE="7"
 SMOOTH_ALPHA_TRANS="0.8"
 SMOOTH_ALPHA_ROT="0.85"
+AUTO_SCALE_SEARCH="1"
+SCALE_MIN="0.90"
+SCALE_MAX="1.10"
+SCALE_STEPS="9"
 
 usage() {
   cat <<'EOF'
@@ -66,9 +70,14 @@ Optional:
   --smooth-window-size  Odd window size for centered smoothing (default: 7)
   --smooth-alpha-trans  Translation EMA alpha in [0,1], higher is smoother (default: 0.8)
   --smooth-alpha-rot    Rotation EMA alpha in [0,1], higher is smoother (default: 0.85)
+  --no-auto-scale-search Disable first-frame mesh auto scale tuning
+  --scale-min           Min scale for auto tuning (default: 0.90)
+  --scale-max           Max scale for auto tuning (default: 1.10)
+  --scale-steps         Number of scale candidates (default: 9)
 
 Outputs:
   - Per-frame pose txt:     <output-dir>/debug/ob_in_cam (or ob_in_cam_smoothed)
+  - Auto-scale report:      <output-dir>/debug/mesh_autoscaled.json (if auto-scale enabled)
   - Per-frame posed meshes: <output-dir>/posed_meshes_flipped/*.ply (Y/Z flipped)
 
 Example:
@@ -125,6 +134,14 @@ while [[ $# -gt 0 ]]; do
       SMOOTH_ALPHA_TRANS="$2"; shift 2 ;;
     --smooth-alpha-rot)
       SMOOTH_ALPHA_ROT="$2"; shift 2 ;;
+    --no-auto-scale-search)
+      AUTO_SCALE_SEARCH="0"; shift 1 ;;
+    --scale-min)
+      SCALE_MIN="$2"; shift 2 ;;
+    --scale-max)
+      SCALE_MAX="$2"; shift 2 ;;
+    --scale-steps)
+      SCALE_STEPS="$2"; shift 2 ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -223,8 +240,22 @@ python '$MOCAP_HOI4D_DIR/tools/foundationpose/prepare_video_pose_scene.py' \
   --frames-dir '$FRAMES_DIR' \
   --video-path '$VIDEO_PATH'
 
+MESH_FILE_FOR_FP='$MESH_FILE'
+if [[ '$AUTO_SCALE_SEARCH' == '1' ]]; then
+  python '$MOCAP_HOI4D_DIR/tools/foundationpose/auto_tune_mesh_scale.py' \
+    --mesh-file '$MESH_FILE' \
+    --scene-dir '$OUTPUT_DIR/$SCENE_NAME' \
+    --output-mesh '$OUTPUT_DIR/mesh_autoscaled.ply' \
+    --output-json '$OUTPUT_DIR/mesh_autoscaled.json' \
+    --est-refine-iter '$EST_REFINE_ITER' \
+    --scale-min '$SCALE_MIN' \
+    --scale-max '$SCALE_MAX' \
+    --scale-steps '$SCALE_STEPS'
+  MESH_FILE_FOR_FP='$OUTPUT_DIR/mesh_autoscaled.ply'
+fi
+
 python run_demo.py \
-  --mesh_file '$MESH_FILE' \
+  --mesh_file "\$MESH_FILE_FOR_FP" \
   --test_scene_dir '$OUTPUT_DIR/$SCENE_NAME' \
   --est_refine_iter '$EST_REFINE_ITER' \
   --track_refine_iter '$TRACK_REFINE_ITER' \
@@ -244,13 +275,13 @@ if [[ '$SMOOTH_POSES' == '1' ]]; then
 fi
 
 python '$MOCAP_HOI4D_DIR/tools/foundationpose/export_posed_meshes.py' \
-  --mesh-file '$MESH_FILE' \
+  --mesh-file "\$MESH_FILE_FOR_FP" \
   --pose-dir "\$POSE_DIR_FOR_VIS" \
   --output-dir '$OUTPUT_DIR/posed_meshes_flipped' \
   --flip-yz
 
 python '$MOCAP_HOI4D_DIR/tools/foundationpose/render_pose_track_vis.py' \
-  --mesh-file '$MESH_FILE' \
+  --mesh-file "\$MESH_FILE_FOR_FP" \
   --scene-dir '$OUTPUT_DIR/$SCENE_NAME' \
   --pose-dir "\$POSE_DIR_FOR_VIS" \
   --output-dir '$OUTPUT_DIR/debug/track_vis' \
@@ -258,6 +289,7 @@ python '$MOCAP_HOI4D_DIR/tools/foundationpose/render_pose_track_vis.py' \
   --fps '$VIS_FPS'
 echo '[run_video_pose] Done. Poses are in: $OUTPUT_DIR/debug/ob_in_cam'
 echo '[run_video_pose] Done. Posed meshes are in: $OUTPUT_DIR/posed_meshes_flipped'
+echo '[run_video_pose] Mesh used for pose: \$MESH_FILE_FOR_FP'
 "
 
 if command -v ffmpeg >/dev/null 2>&1; then
