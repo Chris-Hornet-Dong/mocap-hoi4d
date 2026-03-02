@@ -67,6 +67,10 @@ Optional:
   --smooth-alpha-trans  Translation EMA alpha in [0,1], higher is smoother (default: 0.8)
   --smooth-alpha-rot    Rotation EMA alpha in [0,1], higher is smoother (default: 0.85)
 
+Outputs:
+  - Per-frame pose txt:     <output-dir>/debug/ob_in_cam (or ob_in_cam_smoothed)
+  - Per-frame posed meshes: <output-dir>/posed_meshes_flipped/*.ply (Y/Z flipped)
+
 Example:
   bash mocap_hoi4d/tools/foundationpose/run_video_pose.sh \
     --mesh-file /home/me/outputs/obj/mesh.ply \
@@ -239,14 +243,21 @@ if [[ '$SMOOTH_POSES' == '1' ]]; then
   POSE_DIR_FOR_VIS='$OUTPUT_DIR/debug/ob_in_cam_smoothed'
 fi
 
+python '$MOCAP_HOI4D_DIR/tools/foundationpose/export_posed_meshes.py' \
+  --mesh-file '$MESH_FILE' \
+  --pose-dir "\$POSE_DIR_FOR_VIS" \
+  --output-dir '$OUTPUT_DIR/posed_meshes_flipped' \
+  --flip-yz
+
 python '$MOCAP_HOI4D_DIR/tools/foundationpose/render_pose_track_vis.py' \
   --mesh-file '$MESH_FILE' \
   --scene-dir '$OUTPUT_DIR/$SCENE_NAME' \
-  --pose-dir "$POSE_DIR_FOR_VIS" \
+  --pose-dir "\$POSE_DIR_FOR_VIS" \
   --output-dir '$OUTPUT_DIR/debug/track_vis' \
   --vis-mode '$VIS_MODE' \
   --fps '$VIS_FPS'
 echo '[run_video_pose] Done. Poses are in: $OUTPUT_DIR/debug/ob_in_cam'
+echo '[run_video_pose] Done. Posed meshes are in: $OUTPUT_DIR/posed_meshes_flipped'
 "
 
 if command -v ffmpeg >/dev/null 2>&1; then
