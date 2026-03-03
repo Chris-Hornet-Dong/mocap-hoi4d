@@ -18,8 +18,8 @@ FRAMES_DIR=""
 VIDEO_PATH=""
 OUTPUT_DIR=""
 OBJECT_ID="1"
-EST_REFINE_ITER="5"
-TRACK_REFINE_ITER="2"
+EST_REFINE_ITER="10"
+TRACK_REFINE_ITER="5"
 DEBUG_LEVEL="0"
 SCENE_NAME="scene_from_video"
 VIS_FPS="30"
@@ -230,6 +230,9 @@ docker run --rm \
   "$IMAGE_NAME" \
   bash -lc "
 set -euo pipefail
+
+if [ ! -f '$OUTPUT_DIR/$SCENE_NAME/done' ]; then
+echo 'Prepare scene'
 python '$MOCAP_HOI4D_DIR/tools/foundationpose/prepare_video_pose_scene.py' \
   --mesh-file '$MESH_FILE' \
   --depth-dir '$DEPTH_DIR' \
@@ -239,6 +242,10 @@ python '$MOCAP_HOI4D_DIR/tools/foundationpose/prepare_video_pose_scene.py' \
   --object-id '$OBJECT_ID' \
   --frames-dir '$FRAMES_DIR' \
   --video-path '$VIDEO_PATH'
+touch '$OUTPUT_DIR/$SCENE_NAME/done'
+else
+echo 'Scene already prepared.'
+fi
 
 MESH_FILE_FOR_FP='$MESH_FILE'
 if [[ '$AUTO_SCALE_SEARCH' == '1' ]]; then
