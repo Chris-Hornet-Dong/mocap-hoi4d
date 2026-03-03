@@ -4,6 +4,7 @@ import random
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 import trimesh
@@ -41,6 +42,9 @@ class AlignObjectConfig:
     w_sil: float = 0.8
     w_smooth_trans: float = 4.0
     w_smooth_rot: float = 2.0
+
+    run_stage2: bool = True
+    debug: bool = False
 
 
 class AlignObjectOptimizer:
@@ -85,8 +89,11 @@ class AlignObjectOptimizer:
 
         self.out_pose_mesh = cfg.output_dir / "posed_mesh"
         self.out_overlay = cfg.output_dir / "overlay"
+        self.out_stage1_debug = cfg.output_dir / "stage1_debug"
         self.out_pose_mesh.mkdir(parents=True, exist_ok=True)
         self.out_overlay.mkdir(parents=True, exist_ok=True)
+        if cfg.debug:
+            self.out_stage1_debug.mkdir(parents=True, exist_ok=True)
 
     def _init_translation_from_points(self, points_cam: np.ndarray) -> np.ndarray:
         if points_cam.shape[0] == 0:
@@ -159,15 +166,19 @@ class AlignObjectOptimizer:
 
     def optimize(self) -> tuple[float, list[dict]]:
         scale = self._optimize_global_scale()
-        poses = self._optimize_sequential_poses(scale)
+        poses: list[dict] = []
+        if self.cfg.run_stage2:
+            poses = self._optimize_sequential_poses(scale)
 
         save_pose_json(self.cfg.output_dir / "poses_wxyz.json", scale=scale, poses=poses)
         return scale, poses
 
     def _optimize_global_scale(self) -> float:
         n = len(self.frames)
-        k = min(int(self.cfg.stage1_num_frames), n)
-        indices = sorted(random.sample(range(n), k))
+        # k = min(int(self.cfg.stage1_num_frames), n)
+        # indices = sorted(random.sample(range(n), k))
+        k = 1
+        indices = [0]
 
         init_scale = self._guess_initial_scale()
         log_scale = torch.nn.Parameter(torch.tensor(np.log(init_scale), dtype=torch.float32, device=self.device))
@@ -177,6 +188,7 @@ class AlignObjectOptimizer:
         for idx in indices:
             q = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device))
             t0 = self._init_translation_from_points(self.frames[idx].points_cam)
+            t0 = np.zeros_like(t0)
             t = torch.nn.Parameter(torch.as_tensor(t0, dtype=torch.float32, device=self.device))
             quats.append(q)
             trans.append(t)
@@ -185,7 +197,7 @@ class AlignObjectOptimizer:
         optim = torch.optim.Adam(params, lr=float(self.cfg.stage1_lr))
 
         pbar = tqdm(range(int(self.cfg.stage1_iters)), desc="[Stage1] scale", leave=False)
-        for _ in pbar:
+        for it in pbar:
             optim.zero_grad(set_to_none=True)
             s = torch.exp(log_scale).clamp(1e-4, 1e4)
             loss = torch.zeros((), dtype=torch.float32, device=self.device)
@@ -203,7 +215,86 @@ class AlignObjectOptimizer:
             loss.backward()
             optim.step()
 
+            if self.cfg.debug and len(indices) > 0:
+                dbg_idx = 0
+                frame_dbg = self.frames[indices[dbg_idx]]
+                qn_dbg = normalize_quaternion_wxyz(quats[dbg_idx].detach())
+                R_dbg = quat_wxyz_to_rotmat_torch(qn_dbg[None, :])[0].detach()
+                t_dbg = trans[dbg_idx].detach()
+                s_dbg = torch.exp(log_scale).clamp(1e-4, 1e4).detach()
+                self._export_stage1_iter_debug(
+                    iter_idx=int(it),
+                    frame=frame_dbg,
+                    scale=s_dbg,
+                    R=R_dbg,
+                    t=t_dbg,
+                )
+
         return float(torch.exp(log_scale).detach().cpu().item())
+
+    def _render_points_for_debug(self, frame: FrameData, max_points: int = 60000) -> np.ndarray:
+        pts = frame.points_cam
+        h, w = frame.rgb.shape[:2]
+        if pts.shape[0] == 0:
+            return np.zeros((h, w, 3), dtype=np.float32)
+
+        if pts.shape[0] > max_points:
+            sel = np.random.choice(pts.shape[0], size=max_points, replace=False)
+            pts = pts[sel]
+
+        pts_t = torch.as_tensor(pts.astype(np.float32), dtype=torch.float32, device=self.device)
+        if pts_t.shape[0] == 0:
+            return np.zeros((h, w, 3), dtype=np.float32)
+
+        z = pts_t[:, 2]
+        z_min = torch.quantile(z, 0.05)
+        z_max = torch.quantile(z, 0.95)
+        z_den = torch.clamp(z_max - z_min, min=1e-6)
+        t = torch.clamp((z - z_min) / z_den, 0.0, 1.0)
+        point_colors = torch.stack([t, 1.0 - torch.abs(2.0 * t - 1.0), 1.0 - t], dim=-1)
+
+        K = torch.as_tensor(frame.K.astype(np.float32), dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            ro_pts = self.renderer.render_points(points_cam=pts_t, K=K, point_features_rgb=point_colors)
+        return ro_pts.rgb.detach().cpu().numpy().astype(np.float32)
+
+    def _export_stage1_iter_debug(
+        self,
+        iter_idx: int,
+        frame: FrameData,
+        scale: torch.Tensor,
+        R: torch.Tensor,
+        t: torch.Tensor,
+    ) -> None:
+        with torch.no_grad():
+            K = torch.as_tensor(frame.K.astype(np.float32), dtype=torch.float32, device=self.device)
+            verts_scaled = self.verts_obj * scale.reshape(1, 1)
+            ro_obj = self.renderer.render(
+                verts_obj=verts_scaled,
+                faces=self.faces,
+                R=R,
+                t=t,
+                K=K,
+                vertex_color_rgb=self.vertex_color,
+            )
+
+            input_rgb = frame.rgb.astype(np.uint8)
+            points_rgb = self._render_points_for_debug(frame)
+            obj_rgb = ro_obj.rgb.detach().cpu().numpy().astype(np.float32)
+
+            err = np.abs(obj_rgb - (input_rgb.astype(np.float32) / 255.0)).mean(axis=-1)
+            p95 = float(np.percentile(err, 95))
+            den = max(p95, 1e-6)
+            err_u8 = np.clip(err / den, 0.0, 1.0)
+            err_u8 = (err_u8 * 255.0).astype(np.uint8)
+            err_bgr = cv2.applyColorMap(err_u8, cv2.COLORMAP_JET)
+            err_rgb = cv2.cvtColor(err_bgr, cv2.COLOR_BGR2RGB)
+
+            points_u8 = (np.clip(points_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+            obj_u8 = (np.clip(obj_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+            panel = np.concatenate([input_rgb, points_u8, obj_u8, err_rgb], axis=1)
+            out_path = self.out_stage1_debug / f"iter_{iter_idx:05d}.png"
+            cv2.imwrite(str(out_path), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR))
 
     def _optimize_sequential_poses(self, scale: float) -> list[dict]:
         scale_t = torch.tensor(scale, dtype=torch.float32, device=self.device)

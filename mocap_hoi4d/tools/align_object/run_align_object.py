@@ -55,6 +55,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--w-smooth-rot", type=float, default=2.0)
 
     parser.add_argument("--debug-points", action="store_true", help="仅渲染mask点云与输入图横向对比，不做优化")
+    parser.add_argument("--stage1-only", action="store_true", help="仅运行第一步全局scale优化，跳过第二步逐帧位姿优化")
+    parser.add_argument("--debug", action="store_true", help="优化调试模式：第一步每次迭代保存预览图")
 
     return parser.parse_args()
 
@@ -111,19 +113,23 @@ def main() -> None:
         w_sil=float(args.w_sil),
         w_smooth_trans=float(args.w_smooth_trans),
         w_smooth_rot=float(args.w_smooth_rot),
+        run_stage2=not bool(args.stage1_only),
+        debug=bool(args.debug),
     )
 
     optimizer = AlignObjectOptimizer(cfg=cfg, mesh=mesh, frames=frames)
     scale, poses = optimizer.optimize()
 
     summary = {
-        "mode": "optimize",
+        "mode": "stage1_only" if args.stage1_only else "optimize",
         "scale": float(scale),
         "num_frames": len(poses),
         "pose_json": str((output_dir / "poses_wxyz.json").resolve()),
         "posed_mesh_dir": str((output_dir / "posed_mesh").resolve()),
         "overlay_dir": str((output_dir / "overlay").resolve()),
     }
+    if args.debug:
+        summary["stage1_debug_dir"] = str((output_dir / "stage1_debug").resolve())
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(json.dumps(summary, indent=2, ensure_ascii=False))

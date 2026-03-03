@@ -9,6 +9,7 @@ from pytorch3d.renderer import (
     BlendParams,
     MeshRasterizer,
     MeshRenderer,
+    PerspectiveCameras,
     PointsRasterizationSettings,
     PointsRasterizer,
     PointsRenderer,
@@ -18,7 +19,6 @@ from pytorch3d.renderer import (
     TexturesVertex,
 )
 from pytorch3d.structures import Meshes, Pointclouds
-from pytorch3d.utils import cameras_from_opencv_projection
 
 
 @dataclass
@@ -81,12 +81,28 @@ class DifferentiableMeshRenderer:
         )
 
     def _make_cameras(self, R: torch.Tensor, t: torch.Tensor, K: torch.Tensor) -> object:
-        image_size = torch.tensor([[self.image_h, self.image_w]], dtype=torch.float32, device=self.device)
-        return cameras_from_opencv_projection(
-            R=R[None, ...],
-            tvec=t[None, ...],
-            camera_matrix=K[None, ...],
-            image_size=image_size,
+        K = K.to(self.device, dtype=torch.float32)
+
+        # 输入按 OpenGL convention：+X 右, +Y 上, 相机朝 -Z（前方点 z<0）
+        # PyTorch3D view convention：+X 左, +Y 上, 前方点 z>0。
+        # 从 OpenGL 到 PyTorch3D 需翻转 X 和 Z。
+        flip_xz = torch.diag(torch.tensor([-1.0, 1.0, -1.0], dtype=torch.float32, device=self.device))
+        R_p3d = flip_xz @ R.to(self.device, dtype=torch.float32)
+        t_p3d = flip_xz @ t.to(self.device, dtype=torch.float32)
+
+        fx = K[0, 0]
+        fy = K[1, 1]
+        cx = K[0, 2]
+        cy = K[1, 2]
+
+        return PerspectiveCameras(
+            focal_length=torch.stack([fx, fy], dim=0)[None, :],
+            principal_point=torch.stack([cx, cy], dim=0)[None, :],
+            R=R_p3d[None, ...],
+            T=t_p3d[None, ...],
+            in_ndc=False,
+            image_size=torch.tensor([[self.image_h, self.image_w]], dtype=torch.float32, device=self.device),
+            device=self.device,
         )
 
     def render(

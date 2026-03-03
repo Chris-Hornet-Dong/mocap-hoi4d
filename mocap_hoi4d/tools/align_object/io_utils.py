@@ -154,6 +154,8 @@ def load_frames(
 
         this_depth_scale = 1.0 if depth_scale_npz > 0 else float(depth_scale)
         pts = depth_mask_to_points(depth, mask, K_frame, depth_scale=this_depth_scale)
+        pts[..., 1] *= -1
+        pts[..., 2] *= -1
         frames.append(
             FrameData(
                 frame_id=frame_id,
@@ -272,6 +274,8 @@ def render_points_debug(
     device: str = "cuda",
 ) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
+    ply_dir = output_dir / "ply"
+    ply_dir.mkdir(parents=True, exist_ok=True)
 
     if not frames:
         return {
@@ -285,6 +289,7 @@ def render_points_debug(
     renderer_cache: dict[tuple[int, int], DifferentiableMeshRenderer] = {}
 
     written = 0
+    ply_written = 0
     for frame in tqdm(frames, desc="Rendering points"):
         h, w = frame.rgb.shape[:2]
         key = (h, w)
@@ -293,6 +298,15 @@ def render_points_debug(
         renderer = renderer_cache[key]
 
         points = frame.points_cam
+
+        if points.shape[0] > 0:
+            try:
+                frame_stem = f"{int(frame.frame_id):06d}"
+            except (ValueError, TypeError):
+                frame_stem = str(frame.frame_id)
+            trimesh.PointCloud(vertices=points.astype(np.float32)).export(str(ply_dir / f"{frame_stem}.ply"))
+            ply_written += 1
+
         if points.shape[0] > max_points_per_frame:
             sel = np.random.choice(points.shape[0], size=max_points_per_frame, replace=False)
             points = points[sel]
@@ -300,28 +314,25 @@ def render_points_debug(
         canvas = np.zeros((h, w, 3), dtype=np.uint8)
         if points.shape[0] > 0:
             points_t = torch.from_numpy(points.astype(np.float32)).to(dev)
-            valid = points_t[:, 2] > 1e-6
-            points_t = points_t[valid]
 
-            if points_t.shape[0] > 0:
-                z = points_t[:, 2]
-                z_min = torch.quantile(z, 0.05)
-                z_max = torch.quantile(z, 0.95)
-                z_den = torch.clamp(z_max - z_min, min=1e-6)
-                t = torch.clamp((z - z_min) / z_den, 0.0, 1.0)
-                point_colors = torch.stack(
-                    [
-                        t,
-                        1.0 - torch.abs(2.0 * t - 1.0),
-                        1.0 - t,
-                    ],
-                    dim=-1,
-                )
+            z = points_t[:, 2]
+            z_min = torch.quantile(z, 0.05)
+            z_max = torch.quantile(z, 0.95)
+            z_den = torch.clamp(z_max - z_min, min=1e-6)
+            t = torch.clamp((z - z_min) / z_den, 0.0, 1.0)
+            point_colors = torch.stack(
+                [
+                    t,
+                    1.0 - torch.abs(2.0 * t - 1.0),
+                    1.0 - t,
+                ],
+                dim=-1,
+            )
 
-                K_t = torch.from_numpy(frame.K.astype(np.float32)).to(dev)
-                with torch.no_grad():
-                    render = renderer.render_points(points_cam=points_t, K=K_t, point_features_rgb=point_colors)
-                canvas = (render.rgb.clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+            K_t = torch.from_numpy(frame.K.astype(np.float32)).to(dev)
+            with torch.no_grad():
+                render = renderer.render_points(points_cam=points_t, K=K_t, point_features_rgb=point_colors)
+            canvas = (render.rgb.clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
 
         compare = np.concatenate([frame.rgb, canvas], axis=1)
         cv2.imwrite(str(output_dir / f"{frame.frame_id:06d}.png"), cv2.cvtColor(compare, cv2.COLOR_RGB2BGR))
@@ -340,5 +351,7 @@ def render_points_debug(
         "written": written,
         "compare_dir": str(output_dir.resolve()),
         "compare_video": str(video_path.resolve()),
+        "points_ply_dir": str(ply_dir.resolve()),
+        "points_ply_written": ply_written,
     }
     return summary
