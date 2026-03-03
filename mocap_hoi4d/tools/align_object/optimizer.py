@@ -12,13 +12,9 @@ from tqdm import tqdm
 
 from .diff_renderer import DifferentiableMeshRenderer
 from .io_utils import FrameData, save_overlay, save_pose_json
-from .losses import (
-    LossWeights,
-    icp_point_to_surface_loss,
-    render_photo_and_silhouette_loss,
-    temporal_smoothness_loss,
-)
+from .losses import LossWeights, temporal_smoothness_loss
 from .math_utils import normalize_quaternion_wxyz, pose_matrix_from_rt_np, quat_wxyz_to_rotmat_torch, rotmat_to_quat_wxyz_np
+from .utils import draw_text_on_image
 
 
 @dataclass
@@ -133,12 +129,27 @@ class AlignObjectOptimizer:
         trans: torch.Tensor,
         prev_trans: torch.Tensor | None,
         prev_quat_wxyz: torch.Tensor | None,
-    ) -> torch.Tensor:
+        return_debug: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None]:
         rgb_gt, mask_gt, pts_obs, K = self._frame_tensors(frame)
         R = quat_wxyz_to_rotmat_torch(quat_wxyz[None, :])[0]
 
         transformed_samples = self._transform_mesh_samples(scale=scale, R=R, t=trans)
-        icp = icp_point_to_surface_loss(pts_obs, transformed_samples, max_points=self.cfg.icp_max_obs_points)
+
+        if pts_obs.numel() == 0 or transformed_samples.numel() == 0:
+            pts_obs_sel = pts_obs
+            min_d2 = torch.zeros((0,), dtype=torch.float32, device=self.device)
+            icp = torch.zeros((), dtype=torch.float32, device=self.device)
+        else:
+            max_obs = int(self.cfg.icp_max_obs_points)
+            if pts_obs.shape[0] > max_obs:
+                perm = torch.randperm(pts_obs.shape[0], device=pts_obs.device)[:max_obs]
+                pts_obs_sel = pts_obs[perm]
+            else:
+                pts_obs_sel = pts_obs
+            d = torch.cdist(pts_obs_sel[None, ...], transformed_samples[None, ...], p=2).squeeze(0)
+            min_d2 = d.min(dim=1).values.square()
+            icp = min_d2.mean()
 
         verts_scaled = self.verts_obj * scale.reshape(1, 1)
         ro = self.renderer.render(
@@ -149,8 +160,16 @@ class AlignObjectOptimizer:
             K=K,
             vertex_color_rgb=self.vertex_color,
         )
-        photo, sil = render_photo_and_silhouette_loss(ro.rgb, ro.alpha, rgb_gt, mask_gt)
 
+        mask_gt01 = mask_gt.float().clamp(0.0, 1.0)
+        photo_map = torch.abs(ro.rgb - rgb_gt).mean(dim=-1) * mask_gt01
+        photo = photo_map.mean()
+
+        alpha = ro.alpha.clamp(1e-4, 1.0 - 1e-4)
+        sil_map = -(mask_gt01 * torch.log(alpha) + (1.0 - mask_gt01) * torch.log(1.0 - alpha))
+        sil = sil_map.mean()
+
+        dr_loss_map = self.loss_w.w_rgb * photo_map + self.loss_w.w_sil * sil_map
         loss = self.loss_w.w_icp * icp + self.loss_w.w_rgb * photo + self.loss_w.w_sil * sil
 
         if prev_trans is not None and prev_quat_wxyz is not None:
@@ -162,7 +181,23 @@ class AlignObjectOptimizer:
             )
             loss = loss + self.loss_w.w_smooth_trans * l_t + self.loss_w.w_smooth_rot * l_r
 
-        return loss
+        if not return_debug:
+            return loss, None
+
+        debug_info = {
+            "render_rgb": ro.rgb.detach(),
+            "render_alpha": ro.alpha.detach(),
+            "icp_points_cam": pts_obs_sel.detach(),
+            "icp_min_d2": min_d2.detach(),
+            "photo_map": photo_map.detach(),
+            "sil_map": sil_map.detach(),
+            "dr_loss_map": dr_loss_map.detach(),
+            "gt_mask": mask_gt01.detach(),
+            "frame_icp_loss": icp.detach(),
+            "frame_photo_loss": photo.detach(),
+            "frame_sil_loss": sil.detach(),
+        }
+        return loss, debug_info
 
     def optimize(self) -> tuple[float, list[dict]]:
         scale = self._optimize_global_scale()
@@ -175,10 +210,8 @@ class AlignObjectOptimizer:
 
     def _optimize_global_scale(self) -> float:
         n = len(self.frames)
-        # k = min(int(self.cfg.stage1_num_frames), n)
-        # indices = sorted(random.sample(range(n), k))
-        k = 1
-        indices = [0]
+        k = min(int(self.cfg.stage1_num_frames), n)
+        indices = sorted(random.sample(range(n), k))
 
         init_scale = self._guess_initial_scale()
         log_scale = torch.nn.Parameter(torch.tensor(np.log(init_scale), dtype=torch.float32, device=self.device))
@@ -188,7 +221,6 @@ class AlignObjectOptimizer:
         for idx in indices:
             q = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device))
             t0 = self._init_translation_from_points(self.frames[idx].points_cam)
-            t0 = np.zeros_like(t0)
             t = torch.nn.Parameter(torch.as_tensor(t0, dtype=torch.float32, device=self.device))
             quats.append(q)
             trans.append(t)
@@ -196,41 +228,49 @@ class AlignObjectOptimizer:
         params: list[torch.nn.Parameter] = [log_scale] + quats + trans
         optim = torch.optim.Adam(params, lr=float(self.cfg.stage1_lr))
 
+        best_loss = float("inf")
+        best_scale = init_scale
+
         pbar = tqdm(range(int(self.cfg.stage1_iters)), desc="[Stage1] scale", leave=False)
         for it in pbar:
             optim.zero_grad(set_to_none=True)
             s = torch.exp(log_scale).clamp(1e-4, 1e4)
             loss = torch.zeros((), dtype=torch.float32, device=self.device)
+            stage1_dbg_rows: list[tuple[int, FrameData, dict[str, torch.Tensor]]] = []
             for i, frame_idx in enumerate(indices):
                 qn = normalize_quaternion_wxyz(quats[i])
-                loss = loss + self._single_frame_loss(
+                need_debug = bool(self.cfg.debug)
+                frame_loss, dbg_info = self._single_frame_loss(
                     frame=self.frames[frame_idx],
                     scale=s,
                     quat_wxyz=qn,
                     trans=trans[i],
                     prev_trans=None,
                     prev_quat_wxyz=None,
+                    return_debug=need_debug,
                 )
+                loss = loss + frame_loss
+                if need_debug and dbg_info is not None:
+                    stage1_dbg_rows.append((int(frame_idx), self.frames[frame_idx], dbg_info))
             loss = loss / max(1, len(indices))
+
+            loss_value = float(loss.detach().cpu().item())
+            if loss_value < best_loss:
+                best_loss = loss_value
+                best_scale = float(torch.exp(log_scale).detach().cpu().item())
+
+            pbar.set_postfix(best_scale=f"{best_scale:.6f}", best_loss=f"{best_loss:.6f}")
+
             loss.backward()
             optim.step()
 
-            if self.cfg.debug and len(indices) > 0:
-                dbg_idx = 0
-                frame_dbg = self.frames[indices[dbg_idx]]
-                qn_dbg = normalize_quaternion_wxyz(quats[dbg_idx].detach())
-                R_dbg = quat_wxyz_to_rotmat_torch(qn_dbg[None, :])[0].detach()
-                t_dbg = trans[dbg_idx].detach()
-                s_dbg = torch.exp(log_scale).clamp(1e-4, 1e4).detach()
+            if self.cfg.debug and len(stage1_dbg_rows) > 0:
                 self._export_stage1_iter_debug(
                     iter_idx=int(it),
-                    frame=frame_dbg,
-                    scale=s_dbg,
-                    R=R_dbg,
-                    t=t_dbg,
+                    debug_rows=stage1_dbg_rows,
                 )
 
-        return float(torch.exp(log_scale).detach().cpu().item())
+        return best_scale
 
     def _render_points_for_debug(self, frame: FrameData, max_points: int = 60000) -> np.ndarray:
         pts = frame.points_cam
@@ -261,38 +301,74 @@ class AlignObjectOptimizer:
     def _export_stage1_iter_debug(
         self,
         iter_idx: int,
-        frame: FrameData,
-        scale: torch.Tensor,
-        R: torch.Tensor,
-        t: torch.Tensor,
+        debug_rows: list[tuple[int, FrameData, dict[str, torch.Tensor]]],
     ) -> None:
         with torch.no_grad():
-            K = torch.as_tensor(frame.K.astype(np.float32), dtype=torch.float32, device=self.device)
-            verts_scaled = self.verts_obj * scale.reshape(1, 1)
-            ro_obj = self.renderer.render(
-                verts_obj=verts_scaled,
-                faces=self.faces,
-                R=R,
-                t=t,
-                K=K,
-                vertex_color_rgb=self.vertex_color,
-            )
+            row_panels: list[np.ndarray] = []
 
-            input_rgb = frame.rgb.astype(np.uint8)
-            points_rgb = self._render_points_for_debug(frame)
-            obj_rgb = ro_obj.rgb.detach().cpu().numpy().astype(np.float32)
+            for frame_idx, frame, debug_info in debug_rows:
+                K = torch.as_tensor(frame.K.astype(np.float32), dtype=torch.float32, device=self.device)
 
-            err = np.abs(obj_rgb - (input_rgb.astype(np.float32) / 255.0)).mean(axis=-1)
-            p95 = float(np.percentile(err, 95))
-            den = max(p95, 1e-6)
-            err_u8 = np.clip(err / den, 0.0, 1.0)
-            err_u8 = (err_u8 * 255.0).astype(np.uint8)
-            err_bgr = cv2.applyColorMap(err_u8, cv2.COLORMAP_JET)
-            err_rgb = cv2.cvtColor(err_bgr, cv2.COLOR_BGR2RGB)
+                input_rgb = frame.rgb.astype(np.uint8)
+                input_rgb01 = input_rgb.astype(np.float32) / 255.0
+                obj_rgb = debug_info["render_rgb"].detach().cpu().numpy().astype(np.float32)
+                obj_alpha = debug_info["render_alpha"].detach().cpu().numpy().astype(np.float32)
 
-            points_u8 = (np.clip(points_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
-            obj_u8 = (np.clip(obj_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
-            panel = np.concatenate([input_rgb, points_u8, obj_u8, err_rgb], axis=1)
+                alpha3 = np.clip(obj_alpha[..., None], 0.0, 1.0)
+                overlay_rgb01 = (0.65 * input_rgb01 + 0.35 * np.clip(obj_rgb, 0.0, 1.0)) * alpha3 + input_rgb01 * (1.0 - alpha3)
+                overlay_u8 = (np.clip(overlay_rgb01, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+                err = np.abs(np.clip(obj_rgb, 0.0, 1.0) - input_rgb01).mean(axis=-1)
+                obj_mask = obj_alpha > 0.05
+                err_heat_rgb = np.zeros_like(input_rgb, dtype=np.uint8)
+                if np.any(obj_mask):
+                    err_obj = err[obj_mask]
+                    e_min = float(np.percentile(err_obj, 5))
+                    e_max = float(np.percentile(err_obj, 95))
+                    e_den = max(e_max - e_min, 1e-6)
+                    err_norm = np.clip((err - e_min) / e_den, 0.0, 1.0)
+                    err_u8 = (err_norm * 255.0).astype(np.uint8)
+                    err_bgr = cv2.applyColorMap(err_u8, cv2.COLORMAP_JET)
+                    err_rgb = cv2.cvtColor(err_bgr, cv2.COLOR_BGR2RGB)
+                    err_heat_rgb[obj_mask] = err_rgb[obj_mask]
+
+                icp_vis_u8 = np.zeros_like(input_rgb, dtype=np.uint8)
+                pts_obs_sel = debug_info["icp_points_cam"]
+                min_d2 = debug_info["icp_min_d2"]
+                if pts_obs_sel.shape[0] > 0:
+                    d95 = torch.quantile(min_d2, 0.95)
+                    d_norm = torch.clamp(min_d2 / torch.clamp(d95, min=1e-8), 0.0, 1.0)
+                    icp_colors = torch.stack([d_norm, 1.0 - torch.abs(2.0 * d_norm - 1.0), 1.0 - d_norm], dim=-1)
+                    ro_icp = self.renderer.render_points(points_cam=pts_obs_sel, K=K, point_features_rgb=icp_colors)
+                    icp_vis_u8 = (ro_icp.rgb.detach().cpu().numpy().clip(0.0, 1.0) * 255.0).astype(np.uint8)
+
+                dr_loss_map = debug_info["dr_loss_map"].detach().cpu().numpy().astype(np.float32)
+                gt_mask = debug_info["gt_mask"].detach().cpu().numpy().astype(np.float32)
+                dr_vis_u8 = np.zeros_like(input_rgb, dtype=np.uint8)
+                dr_mask = (gt_mask > 0.5) | (obj_alpha > 0.05)
+                if np.any(dr_mask):
+                    dr_vals = dr_loss_map[dr_mask]
+                    dr_min = float(np.percentile(dr_vals, 5))
+                    dr_max = float(np.percentile(dr_vals, 95))
+                    dr_den = max(dr_max - dr_min, 1e-6)
+                    dr_norm = np.clip((dr_loss_map - dr_min) / dr_den, 0.0, 1.0)
+                    dr_u8 = (dr_norm * 255.0).astype(np.uint8)
+                    dr_bgr = cv2.applyColorMap(dr_u8, cv2.COLORMAP_JET)
+                    dr_rgb = cv2.cvtColor(dr_bgr, cv2.COLOR_BGR2RGB)
+                    dr_vis_u8[dr_mask] = dr_rgb[dr_mask]
+
+                overlay_u8 = draw_text_on_image(overlay_u8, [f"Frame index: {frame_idx}", "Object Overlay"])
+                icp_vis_u8 = draw_text_on_image(icp_vis_u8, f"ICP Loss (w={self.loss_w.w_icp:.3f})")
+                err_heat_rgb = draw_text_on_image(err_heat_rgb, "Render Error Heatmap")
+                dr_vis_u8 = draw_text_on_image(dr_vis_u8, f"DiffRender Loss (w_rgb={self.loss_w.w_rgb:.3f}, w_sil={self.loss_w.w_sil:.3f})")
+
+                row_panel = np.concatenate([overlay_u8, icp_vis_u8, err_heat_rgb, dr_vis_u8], axis=1)
+                row_panels.append(row_panel)
+
+            if len(row_panels) == 0:
+                return
+
+            panel = np.concatenate(row_panels, axis=0)
             out_path = self.out_stage1_debug / f"iter_{iter_idx:05d}.png"
             cv2.imwrite(str(out_path), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR))
 
@@ -320,7 +396,7 @@ class AlignObjectOptimizer:
             for _ in range(int(self.cfg.stage2_iters)):
                 optim.zero_grad(set_to_none=True)
                 qn = normalize_quaternion_wxyz(q)
-                loss = self._single_frame_loss(
+                loss, _ = self._single_frame_loss(
                     frame=frame,
                     scale=scale_t,
                     quat_wxyz=qn,

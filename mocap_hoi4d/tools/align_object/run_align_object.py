@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu"])
     parser.add_argument("--seed", type=int, default=42)
 
-    parser.add_argument("--stage1-num-frames", type=int, default=12)
+    parser.add_argument("--stage1-num-frames", type=int, default=5)
     parser.add_argument("--stage1-iters", type=int, default=180)
     parser.add_argument("--stage1-lr", type=float, default=1e-2)
 

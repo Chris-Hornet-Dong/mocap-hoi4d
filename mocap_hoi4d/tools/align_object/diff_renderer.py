@@ -46,12 +46,16 @@ class DifferentiableMeshRenderer:
             blur_radius=0.0,
             faces_per_pixel=1,
             perspective_correct=True,
+            bin_size=64,
+            max_faces_per_bin=500000,
         )
         rast_sil = RasterizationSettings(
             image_size=(self.image_h, self.image_w),
             blur_radius=1e-5,
             faces_per_pixel=30,
             perspective_correct=True,
+            bin_size=64,
+            max_faces_per_bin=500000,
         )
 
         self.rasterizer_color = MeshRasterizer(raster_settings=rast_color)
@@ -74,6 +78,8 @@ class DifferentiableMeshRenderer:
             image_size=(self.image_h, self.image_w),
             radius=float(point_radius_ndc),
             points_per_pixel=int(points_per_pixel),
+            bin_size=64,
+            max_points_per_bin=500000,
         )
         self.points_renderer = PointsRenderer(
             rasterizer=PointsRasterizer(raster_settings=points_rast),
