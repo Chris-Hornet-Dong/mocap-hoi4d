@@ -4,16 +4,20 @@ from dataclasses import dataclass
 
 import torch
 from pytorch3d.renderer import (
+    AlphaCompositor,
     AmbientLights,
     BlendParams,
     MeshRasterizer,
     MeshRenderer,
+    PointsRasterizationSettings,
+    PointsRasterizer,
+    PointsRenderer,
     RasterizationSettings,
     SoftPhongShader,
     SoftSilhouetteShader,
     TexturesVertex,
 )
-from pytorch3d.structures import Meshes
+from pytorch3d.structures import Meshes, Pointclouds
 from pytorch3d.utils import cameras_from_opencv_projection
 
 
@@ -30,6 +34,8 @@ class DifferentiableMeshRenderer:
         image_w: int,
         device: torch.device,
         bg_color: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        point_radius_ndc: float = 0.005,
+        points_per_pixel: int = 8,
     ) -> None:
         self.image_h = int(image_h)
         self.image_w = int(image_w)
@@ -64,6 +70,16 @@ class DifferentiableMeshRenderer:
             shader=SoftSilhouetteShader(blend_params=BlendParams(sigma=1e-4, gamma=1e-4)),
         )
 
+        points_rast = PointsRasterizationSettings(
+            image_size=(self.image_h, self.image_w),
+            radius=float(point_radius_ndc),
+            points_per_pixel=int(points_per_pixel),
+        )
+        self.points_renderer = PointsRenderer(
+            rasterizer=PointsRasterizer(raster_settings=points_rast),
+            compositor=AlphaCompositor(background_color=bg_color),
+        )
+
     def _make_cameras(self, R: torch.Tensor, t: torch.Tensor, K: torch.Tensor) -> object:
         image_size = torch.tensor([[self.image_h, self.image_w]], dtype=torch.float32, device=self.device)
         return cameras_from_opencv_projection(
@@ -95,3 +111,29 @@ class DifferentiableMeshRenderer:
         sil_rgba = self.sil_renderer(meshes_world=mesh, cameras=cameras)[0]
 
         return RenderOutput(rgb=rgb_rgba[..., :3], alpha=sil_rgba[..., 3].clamp(0.0, 1.0))
+
+    def render_points(
+        self,
+        points_cam: torch.Tensor,
+        K: torch.Tensor,
+        point_features_rgb: torch.Tensor | None = None,
+    ) -> RenderOutput:
+        if points_cam.ndim != 2 or points_cam.shape[1] != 3:
+            raise ValueError(f"points_cam 需为 (N,3)，实际: {tuple(points_cam.shape)}")
+
+        points_cam = points_cam.to(self.device, dtype=torch.float32)
+        K = K.to(self.device, dtype=torch.float32)
+
+        if point_features_rgb is None:
+            point_features_rgb = torch.ones((points_cam.shape[0], 3), dtype=torch.float32, device=self.device)
+        else:
+            point_features_rgb = point_features_rgb.to(self.device, dtype=torch.float32)
+
+        I = torch.eye(3, dtype=torch.float32, device=self.device)
+        z = torch.zeros((3,), dtype=torch.float32, device=self.device)
+        cameras = self._make_cameras(R=I, t=z, K=K)
+
+        pcd = Pointclouds(points=[points_cam], features=[point_features_rgb])
+        rgb = self.points_renderer(point_clouds=pcd, cameras=cameras)[0][..., :3].clamp(0.0, 1.0)
+        alpha = (rgb.sum(dim=-1) > 1e-6).to(dtype=torch.float32)
+        return RenderOutput(rgb=rgb, alpha=alpha)

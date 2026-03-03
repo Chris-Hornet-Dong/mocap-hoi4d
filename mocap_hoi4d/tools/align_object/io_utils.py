@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 import cv2
 import numpy as np
+import torch
 import trimesh
+from tqdm import tqdm
+
+try:
+    from .diff_renderer import DifferentiableMeshRenderer
+except ImportError:
+    from align_object.diff_renderer import DifferentiableMeshRenderer
 
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
@@ -211,66 +219,126 @@ def save_pose_json(path: Path, scale: float, poses: Iterable[dict]) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def images_to_video(
+    output_video_path: Path,
+    fps: float,
+    image_dir: Path,
+    image_name_pattern: str = "*.png",
+    codec: str = "libx264",
+) -> Path:
+    image_dir = image_dir.expanduser().resolve()
+    output_video_path = output_video_path.expanduser().resolve()
+
+    if not image_dir.exists() or not image_dir.is_dir():
+        raise FileNotFoundError(f"图片目录不存在: {image_dir}")
+
+    image_paths = [p for p in image_dir.glob(image_name_pattern) if p.is_file()]
+    if not image_paths:
+        raise FileNotFoundError(f"未匹配到图片: dir={image_dir}, pattern={image_name_pattern}")
+
+    output_video_path.parent.mkdir(parents=True, exist_ok=True)
+    input_pattern = str((image_dir / image_name_pattern).resolve())
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-framerate",
+        str(float(fps)),
+        "-pattern_type",
+        "glob",
+        "-i",
+        input_pattern,
+        "-c:v",
+        codec,
+        "-pix_fmt",
+        "yuv420p",
+        str(output_video_path),
+    ]
+
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except FileNotFoundError as e:
+        raise RuntimeError("未找到 ffmpeg，请先安装 ffmpeg 并确保在 PATH 中可用") from e
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"ffmpeg 生成视频失败: {e.stderr}") from e
+
+    return output_video_path
+
+
 def render_points_debug(
     frames: list[FrameData],
     output_dir: Path,
     max_points_per_frame: int = 60000,
+    device: str = "cuda",
 ) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    written = 0
-    for frame in frames:
-        h, w = frame.rgb.shape[:2]
-        points = frame.points_cam
-        if points.shape[0] == 0:
-            canvas = np.zeros((h, w, 3), dtype=np.uint8)
-            compare = np.concatenate([frame.rgb, canvas], axis=1)
-            cv2.imwrite(str(output_dir / f"{frame.frame_id}.png"), cv2.cvtColor(compare, cv2.COLOR_RGB2BGR))
-            written += 1
-            continue
+    if not frames:
+        return {
+            "mode": "debug_points",
+            "num_frames": 0,
+            "written": 0,
+            "compare_dir": str(output_dir.resolve()),
+        }
 
+    dev = torch.device("cuda" if device == "cuda" and torch.cuda.is_available() else "cpu")
+    renderer_cache: dict[tuple[int, int], DifferentiableMeshRenderer] = {}
+
+    written = 0
+    for frame in tqdm(frames, desc="Rendering points"):
+        h, w = frame.rgb.shape[:2]
+        key = (h, w)
+        if key not in renderer_cache:
+            renderer_cache[key] = DifferentiableMeshRenderer(image_h=h, image_w=w, device=dev)
+        renderer = renderer_cache[key]
+
+        points = frame.points_cam
         if points.shape[0] > max_points_per_frame:
             sel = np.random.choice(points.shape[0], size=max_points_per_frame, replace=False)
             points = points[sel]
 
-        z = points[:, 2]
-        valid_z = z > 1e-6
-        points = points[valid_z]
-        if points.shape[0] == 0:
-            canvas = np.zeros((h, w, 3), dtype=np.uint8)
-            compare = np.concatenate([frame.rgb, canvas], axis=1)
-            cv2.imwrite(str(output_dir / f"{frame.frame_id}.png"), cv2.cvtColor(compare, cv2.COLOR_RGB2BGR))
-            written += 1
-            continue
-
-        proj = (frame.K @ points.T).T
-        us = np.round(proj[:, 0] / proj[:, 2]).astype(np.int32)
-        vs = np.round(proj[:, 1] / proj[:, 2]).astype(np.int32)
-
-        in_img = (us >= 0) & (us < w) & (vs >= 0) & (vs < h)
-        us = us[in_img]
-        vs = vs[in_img]
-        zs = points[in_img, 2]
-
         canvas = np.zeros((h, w, 3), dtype=np.uint8)
-        if zs.shape[0] > 0:
-            z_min = float(np.percentile(zs, 5))
-            z_max = float(np.percentile(zs, 95))
-            z_den = max(z_max - z_min, 1e-6)
-            t = np.clip((zs - z_min) / z_den, 0.0, 1.0)
-            r = (255.0 * t).astype(np.uint8)
-            g = (255.0 * (1.0 - np.abs(2.0 * t - 1.0))).astype(np.uint8)
-            b = (255.0 * (1.0 - t)).astype(np.uint8)
-            canvas[vs, us] = np.stack([r, g, b], axis=-1)
+        if points.shape[0] > 0:
+            points_t = torch.from_numpy(points.astype(np.float32)).to(dev)
+            valid = points_t[:, 2] > 1e-6
+            points_t = points_t[valid]
+
+            if points_t.shape[0] > 0:
+                z = points_t[:, 2]
+                z_min = torch.quantile(z, 0.05)
+                z_max = torch.quantile(z, 0.95)
+                z_den = torch.clamp(z_max - z_min, min=1e-6)
+                t = torch.clamp((z - z_min) / z_den, 0.0, 1.0)
+                point_colors = torch.stack(
+                    [
+                        t,
+                        1.0 - torch.abs(2.0 * t - 1.0),
+                        1.0 - t,
+                    ],
+                    dim=-1,
+                )
+
+                K_t = torch.from_numpy(frame.K.astype(np.float32)).to(dev)
+                with torch.no_grad():
+                    render = renderer.render_points(points_cam=points_t, K=K_t, point_features_rgb=point_colors)
+                canvas = (render.rgb.clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
 
         compare = np.concatenate([frame.rgb, canvas], axis=1)
-        cv2.imwrite(str(output_dir / f"{frame.frame_id}.png"), cv2.cvtColor(compare, cv2.COLOR_RGB2BGR))
+        cv2.imwrite(str(output_dir / f"{frame.frame_id:06d}.png"), cv2.cvtColor(compare, cv2.COLOR_RGB2BGR))
         written += 1
+
+    video_path = images_to_video(
+        output_video_path=output_dir.with_suffix(".mp4"),
+        fps=30,
+        image_dir=output_dir,
+    )
 
     summary = {
         "mode": "debug_points",
+        "device": str(dev),
         "num_frames": len(frames),
         "written": written,
         "compare_dir": str(output_dir.resolve()),
+        "compare_video": str(video_path.resolve()),
     }
     return summary

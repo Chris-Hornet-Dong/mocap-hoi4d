@@ -86,7 +86,7 @@ def main() -> None:
     )
 
     if args.debug_points:
-        summary = render_points_debug(frames=frames, output_dir=output_dir / "debug_points")
+        summary = render_points_debug(frames=frames, output_dir=output_dir / "debug_points", device=args.device)
         (output_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return
