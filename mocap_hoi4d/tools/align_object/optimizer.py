@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -39,8 +39,14 @@ class AlignObjectConfig:
     w_smooth_trans: float = 4.0
     w_smooth_rot: float = 2.0
 
-    run_stage2: bool = True
+    stage3_num_frames: int = 5
+    stage3_iters: int = 120
+    stage3_lr: float = 7e-3
+
+    stage1_frame_index: int = -1
+    run_stages: tuple[str, ...] = field(default_factory=lambda: ("1", "2", "3", "4"))
     debug: bool = False
+    overwrite: bool = False
 
 
 class AlignObjectOptimizer:
@@ -85,11 +91,13 @@ class AlignObjectOptimizer:
 
         self.out_pose_mesh = cfg.output_dir / "posed_mesh"
         self.out_overlay = cfg.output_dir / "overlay"
-        self.out_stage1_debug = cfg.output_dir / "stage1_debug"
+        self.out_debug_dir = cfg.output_dir / "debug"
+        self.out_cache_dir = cfg.output_dir / "cache"
         self.out_pose_mesh.mkdir(parents=True, exist_ok=True)
         self.out_overlay.mkdir(parents=True, exist_ok=True)
+        self.out_cache_dir.mkdir(parents=True, exist_ok=True)
         if cfg.debug:
-            self.out_stage1_debug.mkdir(parents=True, exist_ok=True)
+            self.out_debug_dir.mkdir(parents=True, exist_ok=True)
 
     def _init_translation_from_points(self, points_cam: np.ndarray) -> np.ndarray:
         if points_cam.shape[0] == 0:
@@ -199,78 +207,174 @@ class AlignObjectOptimizer:
         }
         return loss, debug_info
 
+    def _stage_cache_file(self, stage_tag: str) -> Path:
+        return self.out_cache_dir / f"{stage_tag}.npz"
+
+    def _stage_frame_cache_file(self, stage_tag: str, frame_id: str) -> Path:
+        return self.out_cache_dir / stage_tag / f"{frame_id}.npz"
+
+    def _save_stage1_cache(self, scale: float, pivot_idx: int, pivot_q: torch.Tensor, pivot_t: torch.Tensor) -> None:
+        out = self._stage_cache_file("stage1")
+        np.savez(
+            str(out),
+            scale=np.array([float(scale)], dtype=np.float32),
+            pivot_idx=np.array([int(pivot_idx)], dtype=np.int64),
+            q=pivot_q.detach().cpu().numpy().astype(np.float32),
+            t=pivot_t.detach().cpu().numpy().astype(np.float32),
+        )
+
+    def _load_stage1_cache(self) -> tuple[float, int, torch.Tensor, torch.Tensor] | None:
+        path = self._stage_cache_file("stage1")
+        if self.cfg.overwrite or (not path.exists()):
+            return None
+        data = np.load(str(path), allow_pickle=False)
+        scale = float(np.asarray(data["scale"]).reshape(-1)[0])
+        pivot_idx = int(np.asarray(data["pivot_idx"]).reshape(-1)[0])
+        q = torch.as_tensor(np.asarray(data["q"], dtype=np.float32), dtype=torch.float32, device=self.device)
+        t = torch.as_tensor(np.asarray(data["t"], dtype=np.float32), dtype=torch.float32, device=self.device)
+        return scale, pivot_idx, normalize_quaternion_wxyz(q), t
+
+    def _save_stage3_cache(self, scale: float) -> None:
+        out = self._stage_cache_file("stage3")
+        np.savez(str(out), scale=np.array([float(scale)], dtype=np.float32))
+
+    def _load_stage3_cache(self) -> float | None:
+        path = self._stage_cache_file("stage3")
+        if self.cfg.overwrite or (not path.exists()):
+            return None
+        data = np.load(str(path), allow_pickle=False)
+        return float(np.asarray(data["scale"]).reshape(-1)[0])
+
     def optimize(self) -> tuple[float, list[dict]]:
-        scale = self._optimize_global_scale()
+        pivot_idx = self._resolve_stage1_frame_index()
+        current_scale = self._guess_initial_scale()
+
+        pivot_q = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device)
+        pivot_t = torch.as_tensor(
+            self._init_translation_from_points(self.frames[pivot_idx].points_cam),
+            dtype=torch.float32,
+            device=self.device,
+        )
+
+        quats_state: list[torch.Tensor] | None = None
+        trans_state: list[torch.Tensor] | None = None
+
+        stages = list(self.cfg.run_stages)
+        if "1" in stages:
+            stage1_cached = self._load_stage1_cache()
+            if stage1_cached is not None:
+                current_scale, cached_pivot_idx, pivot_q, pivot_t = stage1_cached
+                if 0 <= cached_pivot_idx < len(self.frames):
+                    pivot_idx = cached_pivot_idx
+            else:
+                current_scale, pivot_q, pivot_t = self._optimize_single_frame_scale(frame_idx=pivot_idx)
+                self._save_stage1_cache(scale=current_scale, pivot_idx=pivot_idx, pivot_q=pivot_q, pivot_t=pivot_t)
+
+        if "2" in stages:
+            quats_state, trans_state = self._optimize_bidirectional_poses(
+                scale=current_scale,
+                pivot_idx=pivot_idx,
+                pivot_q=pivot_q,
+                pivot_t=pivot_t,
+                init_quats=quats_state,
+                init_trans=trans_state,
+                desc="[Stage2] poses",
+                stage_tag="stage2",
+            )
+
+        if "3" in stages:
+            stage3_cached = self._load_stage3_cache()
+            if stage3_cached is not None:
+                current_scale = stage3_cached
+            else:
+                current_scale = self._refine_scale_from_random_frames(
+                    init_scale=current_scale,
+                    quats_state=quats_state,
+                    trans_state=trans_state,
+                )
+                self._save_stage3_cache(scale=current_scale)
+
+        if "4" in stages:
+            quats_state, trans_state = self._optimize_bidirectional_poses(
+                scale=current_scale,
+                pivot_idx=pivot_idx,
+                pivot_q=pivot_q,
+                pivot_t=pivot_t,
+                init_quats=quats_state,
+                init_trans=trans_state,
+                desc="[Stage4] poses",
+                stage_tag="stage4",
+            )
+
         poses: list[dict] = []
-        if self.cfg.run_stage2:
-            poses = self._optimize_sequential_poses(scale)
+        if quats_state is not None and trans_state is not None:
+            poses = self._build_pose_results(quats_state=quats_state, trans_state=trans_state)
+            self._export_all_frame_debug(scale=current_scale, quats_state=quats_state, trans_state=trans_state)
 
-        save_pose_json(self.cfg.output_dir / "poses_wxyz.json", scale=scale, poses=poses)
-        return scale, poses
+        save_pose_json(self.cfg.output_dir / "poses_wxyz.json", scale=current_scale, poses=poses)
+        return current_scale, poses
 
-    def _optimize_global_scale(self) -> float:
+    def _resolve_stage1_frame_index(self) -> int:
         n = len(self.frames)
-        k = min(int(self.cfg.stage1_num_frames), n)
-        indices = sorted(random.sample(range(n), k))
+        if n <= 0:
+            raise ValueError("空序列，无法优化")
+        if int(self.cfg.stage1_frame_index) < 0:
+            return n // 2
+        return int(np.clip(int(self.cfg.stage1_frame_index), 0, n - 1))
 
+    def _optimize_single_frame_scale(self, frame_idx: int) -> tuple[float, torch.Tensor, torch.Tensor]:
         init_scale = self._guess_initial_scale()
+        frame = self.frames[frame_idx]
+
         log_scale = torch.nn.Parameter(torch.tensor(np.log(init_scale), dtype=torch.float32, device=self.device))
+        q = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device))
+        t_init = self._init_translation_from_points(frame.points_cam)
+        t = torch.nn.Parameter(torch.as_tensor(t_init, dtype=torch.float32, device=self.device))
 
-        quats = []
-        trans = []
-        for idx in indices:
-            q = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device))
-            t0 = self._init_translation_from_points(self.frames[idx].points_cam)
-            t = torch.nn.Parameter(torch.as_tensor(t0, dtype=torch.float32, device=self.device))
-            quats.append(q)
-            trans.append(t)
-
-        params: list[torch.nn.Parameter] = [log_scale] + quats + trans
-        optim = torch.optim.Adam(params, lr=float(self.cfg.stage1_lr))
+        optim = torch.optim.Adam([log_scale, q, t], lr=float(self.cfg.stage1_lr))
 
         best_loss = float("inf")
-        best_scale = init_scale
+        best_log_scale = log_scale.detach().clone()
+        best_q = normalize_quaternion_wxyz(q.detach())
+        best_t = t.detach().clone()
 
-        pbar = tqdm(range(int(self.cfg.stage1_iters)), desc="[Stage1] scale", leave=False)
+        pbar = tqdm(range(int(self.cfg.stage1_iters)), desc="[Stage1] single-frame scale", leave=False)
         for it in pbar:
             optim.zero_grad(set_to_none=True)
             s = torch.exp(log_scale).clamp(1e-4, 1e4)
-            loss = torch.zeros((), dtype=torch.float32, device=self.device)
-            stage1_dbg_rows: list[tuple[int, FrameData, dict[str, torch.Tensor]]] = []
-            for i, frame_idx in enumerate(indices):
-                qn = normalize_quaternion_wxyz(quats[i])
-                need_debug = bool(self.cfg.debug)
-                frame_loss, dbg_info = self._single_frame_loss(
-                    frame=self.frames[frame_idx],
-                    scale=s,
-                    quat_wxyz=qn,
-                    trans=trans[i],
-                    prev_trans=None,
-                    prev_quat_wxyz=None,
-                    return_debug=need_debug,
-                )
-                loss = loss + frame_loss
-                if need_debug and dbg_info is not None:
-                    stage1_dbg_rows.append((int(frame_idx), self.frames[frame_idx], dbg_info))
-            loss = loss / max(1, len(indices))
+            qn = normalize_quaternion_wxyz(q)
+            loss, dbg_info = self._single_frame_loss(
+                frame=frame,
+                scale=s,
+                quat_wxyz=qn,
+                trans=t,
+                prev_trans=None,
+                prev_quat_wxyz=None,
+                return_debug=bool(self.cfg.debug),
+            )
 
             loss_value = float(loss.detach().cpu().item())
             if loss_value < best_loss:
                 best_loss = loss_value
-                best_scale = float(torch.exp(log_scale).detach().cpu().item())
+                best_log_scale = log_scale.detach().clone()
+                best_q = qn.detach().clone()
+                best_t = t.detach().clone()
 
+            best_scale = float(torch.exp(best_log_scale).detach().cpu().item())
             pbar.set_postfix(best_scale=f"{best_scale:.6f}", best_loss=f"{best_loss:.6f}")
 
             loss.backward()
             optim.step()
 
-            if self.cfg.debug and len(stage1_dbg_rows) > 0:
-                self._export_stage1_iter_debug(
-                    iter_idx=int(it),
-                    debug_rows=stage1_dbg_rows,
+            if self.cfg.debug and dbg_info is not None:
+                self._export_debug_image(
+                    index=int(it),
+                    debug_rows=[(int(frame_idx), frame, dbg_info)],
+                    stage_tag="stage1",
                 )
 
-        return best_scale
+        final_scale = float(torch.exp(best_log_scale).detach().cpu().item())
+        return final_scale, best_q.detach(), best_t.detach()
 
     def _render_points_for_debug(self, frame: FrameData, max_points: int = 60000) -> np.ndarray:
         pts = frame.points_cam
@@ -298,10 +402,11 @@ class AlignObjectOptimizer:
             ro_pts = self.renderer.render_points(points_cam=pts_t, K=K, point_features_rgb=point_colors)
         return ro_pts.rgb.detach().cpu().numpy().astype(np.float32)
 
-    def _export_stage1_iter_debug(
+    def _export_debug_image(
         self,
-        iter_idx: int,
+        index: int,
         debug_rows: list[tuple[int, FrameData, dict[str, torch.Tensor]]],
+        stage_tag: str,
     ) -> None:
         with torch.no_grad():
             row_panels: list[np.ndarray] = []
@@ -369,55 +474,210 @@ class AlignObjectOptimizer:
                 return
 
             panel = np.concatenate(row_panels, axis=0)
-            out_path = self.out_stage1_debug / f"iter_{iter_idx:05d}.png"
+            out_path = self.out_debug_dir / f"{stage_tag}" / f"{index:05d}.png"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(out_path), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR))
 
-    def _optimize_sequential_poses(self, scale: float) -> list[dict]:
-        scale_t = torch.tensor(scale, dtype=torch.float32, device=self.device)
-        results: list[dict] = []
+    def _optimize_bidirectional_poses(
+        self,
+        scale: float,
+        pivot_idx: int,
+        pivot_q: torch.Tensor,
+        pivot_t: torch.Tensor,
+        init_quats: list[torch.Tensor] | None,
+        init_trans: list[torch.Tensor] | None,
+        desc: str,
+        stage_tag: str,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        n = len(self.frames)
+        scale_f = float(scale)
+        scale_t = torch.tensor(scale_f, dtype=torch.float32, device=self.device)
+        stage_cache_dir = self.out_cache_dir / stage_tag
+        stage_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        prev_t = None
-        prev_q = None
+        if init_quats is None or len(init_quats) != n:
+            quats_state = [torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device) for _ in range(n)]
+        else:
+            quats_state = [normalize_quaternion_wxyz(q.detach().clone()) for q in init_quats]
 
-        for i, frame in enumerate(tqdm(self.frames, desc="[Stage2] poses", leave=False)):
-            if i == 0 or prev_t is None or prev_q is None:
-                q = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device))
-                t_init = self._init_translation_from_points(frame.points_cam)
-                t = torch.nn.Parameter(torch.as_tensor(t_init, dtype=torch.float32, device=self.device))
-                smooth_prev_t = None
-                smooth_prev_q = None
+        if init_trans is None or len(init_trans) != n:
+            trans_state = [
+                torch.as_tensor(self._init_translation_from_points(frame.points_cam), dtype=torch.float32, device=self.device)
+                for frame in self.frames
+            ]
+        else:
+            trans_state = [t.detach().clone() for t in init_trans]
+
+        quats_state[pivot_idx] = normalize_quaternion_wxyz(pivot_q.detach().clone())
+        trans_state[pivot_idx] = pivot_t.detach().clone()
+
+        order: list[int] = [pivot_idx]
+        for left in range(pivot_idx - 1, -1, -1):
+            order.append(left)
+        for right in range(pivot_idx + 1, n):
+            order.append(right)
+
+        for frame_idx in tqdm(order, desc=desc, leave=False):
+            frame = self.frames[frame_idx]
+            cache_path = self._stage_frame_cache_file(stage_tag=stage_tag, frame_id=frame.frame_id)
+
+            if frame_idx == pivot_idx:
+                prev_q = None
+                prev_t = None
+            elif frame_idx < pivot_idx:
+                prev_q = quats_state[frame_idx + 1]
+                prev_t = trans_state[frame_idx + 1]
             else:
-                q = torch.nn.Parameter(prev_q.detach().clone())
-                t = torch.nn.Parameter(prev_t.detach().clone())
-                smooth_prev_t = prev_t.detach().clone()
-                smooth_prev_q = prev_q.detach().clone()
+                prev_q = quats_state[frame_idx - 1]
+                prev_t = trans_state[frame_idx - 1]
 
-            optim = torch.optim.Adam([q, t], lr=float(self.cfg.stage2_lr))
-            for _ in range(int(self.cfg.stage2_iters)):
-                optim.zero_grad(set_to_none=True)
-                qn = normalize_quaternion_wxyz(q)
-                loss, _ = self._single_frame_loss(
-                    frame=frame,
-                    scale=scale_t,
-                    quat_wxyz=qn,
-                    trans=t,
-                    prev_trans=smooth_prev_t,
-                    prev_quat_wxyz=smooth_prev_q,
+            loaded_from_cache = False
+            if (not self.cfg.overwrite) and cache_path.exists():
+                data = np.load(str(cache_path), allow_pickle=False)
+                cached_scale = float(np.asarray(data["scale"]).reshape(-1)[0]) if "scale" in data.files else scale_f
+                if abs(cached_scale - scale_f) <= 1e-8:
+                    q_final = torch.as_tensor(np.asarray(data["q"], dtype=np.float32), dtype=torch.float32, device=self.device)
+                    t_final = torch.as_tensor(np.asarray(data["t"], dtype=np.float32), dtype=torch.float32, device=self.device)
+                    quats_state[frame_idx] = normalize_quaternion_wxyz(q_final)
+                    trans_state[frame_idx] = t_final
+                    loaded_from_cache = True
+
+            if not loaded_from_cache:
+                q_init = quats_state[frame_idx]
+                t_init = trans_state[frame_idx]
+                q_param = torch.nn.Parameter(q_init.detach().clone())
+                t_param = torch.nn.Parameter(t_init.detach().clone())
+                optim = torch.optim.Adam([q_param, t_param], lr=float(self.cfg.stage2_lr))
+
+                for _ in range(int(self.cfg.stage2_iters)):
+                    optim.zero_grad(set_to_none=True)
+                    qn = normalize_quaternion_wxyz(q_param)
+                    loss, _ = self._single_frame_loss(
+                        frame=frame,
+                        scale=scale_t,
+                        quat_wxyz=qn,
+                        trans=t_param,
+                        prev_trans=None if prev_t is None else prev_t.detach(),
+                        prev_quat_wxyz=None if prev_q is None else prev_q.detach(),
+                    )
+                    loss.backward()
+                    optim.step()
+
+                q_final = normalize_quaternion_wxyz(q_param.detach())
+                t_final = t_param.detach().clone()
+                quats_state[frame_idx] = q_final
+                trans_state[frame_idx] = t_final
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(
+                    str(cache_path),
+                    frame_idx=np.array([int(frame_idx)], dtype=np.int64),
+                    frame_id=np.array([str(frame.frame_id)]),
+                    scale=np.array([scale_f], dtype=np.float32),
+                    q=q_final.detach().cpu().numpy().astype(np.float32),
+                    t=t_final.detach().cpu().numpy().astype(np.float32),
                 )
-                loss.backward()
-                optim.step()
 
-            qn = normalize_quaternion_wxyz(q).detach()
-            t_det = t.detach()
-            R_det = quat_wxyz_to_rotmat_torch(qn[None, :])[0].detach()
+            if self.cfg.debug:
+                q_dbg = quats_state[frame_idx]
+                t_dbg = trans_state[frame_idx]
+                with torch.no_grad():
+                    _, dbg_info = self._single_frame_loss(
+                        frame=frame,
+                        scale=scale_t,
+                        quat_wxyz=q_dbg,
+                        trans=t_dbg,
+                        prev_trans=None if prev_t is None else prev_t.detach(),
+                        prev_quat_wxyz=None if prev_q is None else prev_q.detach(),
+                        return_debug=True,
+                    )
+                if dbg_info is not None:
+                    self._export_debug_image(
+                        index=frame_idx,
+                        debug_rows=[(int(frame_idx), frame, dbg_info)],
+                        stage_tag=stage_tag,
+                    )
 
-            self._export_frame_debug(frame, scale, R_det, t_det)
+        return quats_state, trans_state
 
-            rot_np = R_det.cpu().numpy()
-            t_np = t_det.cpu().numpy()
+    def _refine_scale_from_random_frames(
+        self,
+        init_scale: float,
+        quats_state: list[torch.Tensor] | None,
+        trans_state: list[torch.Tensor] | None,
+    ) -> float:
+        n = len(self.frames)
+        k = min(int(self.cfg.stage3_num_frames), n)
+        indices = sorted(random.sample(range(n), k))
+
+        log_scale = torch.nn.Parameter(torch.tensor(np.log(max(float(init_scale), 1e-8)), dtype=torch.float32, device=self.device))
+        quats: list[torch.nn.Parameter] = []
+        trans: list[torch.nn.Parameter] = []
+        for idx in indices:
+            if quats_state is not None and len(quats_state) == n:
+                q_init = normalize_quaternion_wxyz(quats_state[idx].detach())
+            else:
+                q_init = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device)
+            if trans_state is not None and len(trans_state) == n:
+                t_init = trans_state[idx].detach().clone()
+            else:
+                t_init = torch.as_tensor(self._init_translation_from_points(self.frames[idx].points_cam), dtype=torch.float32, device=self.device)
+
+            quats.append(torch.nn.Parameter(q_init.clone()))
+            trans.append(torch.nn.Parameter(t_init.clone()))
+
+        optim = torch.optim.Adam([log_scale] + quats + trans, lr=float(self.cfg.stage3_lr))
+
+        best_loss = float("inf")
+        best_log_scale = log_scale.detach().clone()
+
+        pbar = tqdm(range(int(self.cfg.stage3_iters)), desc="[Stage3] refine scale", leave=False)
+        for it in pbar:
+            optim.zero_grad(set_to_none=True)
+            s = torch.exp(log_scale).clamp(1e-4, 1e4)
+            loss = torch.zeros((), dtype=torch.float32, device=self.device)
+            debug_rows: list[tuple[int, FrameData, dict[str, torch.Tensor]]] = []
+
+            for i, frame_idx in enumerate(indices):
+                qn = normalize_quaternion_wxyz(quats[i])
+                frame_loss, dbg_info = self._single_frame_loss(
+                    frame=self.frames[frame_idx],
+                    scale=s,
+                    quat_wxyz=qn,
+                    trans=trans[i],
+                    prev_trans=None,
+                    prev_quat_wxyz=None,
+                    return_debug=bool(self.cfg.debug),
+                )
+                loss = loss + frame_loss
+                if self.cfg.debug and dbg_info is not None:
+                    debug_rows.append((int(frame_idx), self.frames[frame_idx], dbg_info))
+
+            loss = loss / max(1, len(indices))
+            loss_value = float(loss.detach().cpu().item())
+            if loss_value < best_loss:
+                best_loss = loss_value
+                best_log_scale = log_scale.detach().clone()
+
+            best_scale = float(torch.exp(best_log_scale).detach().cpu().item())
+            pbar.set_postfix(best_scale=f"{best_scale:.6f}", best_loss=f"{best_loss:.6f}")
+
+            loss.backward()
+            optim.step()
+
+            if self.cfg.debug and len(debug_rows) > 0:
+                self._export_debug_image(index=int(it), debug_rows=debug_rows, stage_tag="stage3")
+
+        return float(torch.exp(best_log_scale).detach().cpu().item())
+
+    def _build_pose_results(self, quats_state: list[torch.Tensor], trans_state: list[torch.Tensor]) -> list[dict]:
+        results: list[dict] = []
+        for frame, q, t in zip(self.frames, quats_state, trans_state):
+            qn = normalize_quaternion_wxyz(q.detach())
+            R = quat_wxyz_to_rotmat_torch(qn[None, :])[0].detach()
+            rot_np = R.cpu().numpy()
+            t_np = t.detach().cpu().numpy()
             quat_np = rotmat_to_quat_wxyz_np(rot_np)
             pose44 = pose_matrix_from_rt_np(rot_np, t_np)
-
             results.append(
                 {
                     "frame_id": frame.frame_id,
@@ -426,11 +686,13 @@ class AlignObjectOptimizer:
                     "pose_4x4": [[float(v) for v in row] for row in pose44.tolist()],
                 }
             )
-
-            prev_q = qn
-            prev_t = t_det
-
         return results
+
+    def _export_all_frame_debug(self, scale: float, quats_state: list[torch.Tensor], trans_state: list[torch.Tensor]) -> None:
+        for frame, q, t in zip(self.frames, quats_state, trans_state):
+            qn = normalize_quaternion_wxyz(q.detach())
+            R = quat_wxyz_to_rotmat_torch(qn[None, :])[0].detach()
+            self._export_frame_debug(frame, scale, R, t.detach())
 
     def _export_frame_debug(self, frame: FrameData, scale: float, R: torch.Tensor, t: torch.Tensor) -> None:
         with torch.no_grad():

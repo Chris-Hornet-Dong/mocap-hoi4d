@@ -19,8 +19,23 @@ except ImportError:
     from align_object.optimizer import AlignObjectConfig, AlignObjectOptimizer
 
 
+def _parse_run_stages(raw: str) -> tuple[str, ...]:
+    items = [s.strip() for s in str(raw).split(",") if s.strip()]
+    if len(items) == 0:
+        raise ValueError("--run-stages 不能为空")
+
+    valid = {"1", "2", "3", "4"}
+    dedup: list[str] = []
+    for s in items:
+        if s not in valid:
+            raise ValueError(f"非法stage: {s}，仅支持 1,2,3,4")
+        if s not in dedup:
+            dedup.append(s)
+    return tuple(dedup)
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="两阶段优化物体姿态（ICP + 可微渲染）")
+    parser = argparse.ArgumentParser(description="四阶段优化物体姿态（scale 与逐帧 pose 联合）")
     parser.add_argument("--rgb-dir", required=True, type=str, help="原始图片目录")
     parser.add_argument("--mask-dir", required=True, type=str, help="object mask目录")
     parser.add_argument("--depth-dir", required=True, type=str, help="深度图目录（支持 get_video_depths 导出的 .npz）")
@@ -45,6 +60,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stage2-iters", type=int, default=80)
     parser.add_argument("--stage2-lr", type=float, default=8e-3)
 
+    parser.add_argument("--stage3-num-frames", type=int, default=5)
+    parser.add_argument("--stage3-iters", type=int, default=120)
+    parser.add_argument("--stage3-lr", type=float, default=7e-3)
+
+    parser.add_argument("--stage1-frame-index", type=int, default=-1, help="单帧scale优化锚点帧，-1表示中间帧")
+    parser.add_argument("--run-stages", type=str, default="1,2,3,4", help="指定执行的stage，例如 1,2 或 1,2,3,4")
+
     parser.add_argument("--mesh-surface-samples", type=int, default=3500)
     parser.add_argument("--icp-max-obs-points", type=int, default=2500)
 
@@ -54,9 +76,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--w-smooth-trans", type=float, default=4.0)
     parser.add_argument("--w-smooth-rot", type=float, default=2.0)
 
+    parser.add_argument("--overwrite", action="store_true", help="忽略已有阶段npz缓存，强制重新优化")
+
     parser.add_argument("--debug-points", action="store_true", help="仅渲染mask点云与输入图横向对比，不做优化")
-    parser.add_argument("--stage1-only", action="store_true", help="仅运行第一步全局scale优化，跳过第二步逐帧位姿优化")
-    parser.add_argument("--debug", action="store_true", help="优化调试模式：第一步每次迭代保存预览图")
+    parser.add_argument("--debug", action="store_true", help="优化调试模式：stage1/stage3 每次迭代保存预览图")
 
     return parser.parse_args()
 
@@ -97,6 +120,8 @@ def main() -> None:
         raise ValueError("未提供 --mesh；优化模式下必须提供 mesh 路径")
 
     mesh = load_mesh(mesh_path)
+    run_stages = _parse_run_stages(args.run_stages)
+
     cfg = AlignObjectConfig(
         output_dir=output_dir,
         device=args.device,
@@ -106,6 +131,11 @@ def main() -> None:
         stage1_lr=float(args.stage1_lr),
         stage2_iters=int(args.stage2_iters),
         stage2_lr=float(args.stage2_lr),
+        stage3_num_frames=int(args.stage3_num_frames),
+        stage3_iters=int(args.stage3_iters),
+        stage3_lr=float(args.stage3_lr),
+        stage1_frame_index=int(args.stage1_frame_index),
+        run_stages=run_stages,
         mesh_surface_samples=int(args.mesh_surface_samples),
         icp_max_obs_points=int(args.icp_max_obs_points),
         w_icp=float(args.w_icp),
@@ -113,23 +143,22 @@ def main() -> None:
         w_sil=float(args.w_sil),
         w_smooth_trans=float(args.w_smooth_trans),
         w_smooth_rot=float(args.w_smooth_rot),
-        run_stage2=not bool(args.stage1_only),
         debug=bool(args.debug),
+        overwrite=bool(args.overwrite),
     )
 
     optimizer = AlignObjectOptimizer(cfg=cfg, mesh=mesh, frames=frames)
     scale, poses = optimizer.optimize()
 
     summary = {
-        "mode": "stage1_only" if args.stage1_only else "optimize",
+        "mode": "optimize",
+        "run_stages": list(run_stages),
         "scale": float(scale),
         "num_frames": len(poses),
         "pose_json": str((output_dir / "poses_wxyz.json").resolve()),
         "posed_mesh_dir": str((output_dir / "posed_mesh").resolve()),
         "overlay_dir": str((output_dir / "overlay").resolve()),
     }
-    if args.debug:
-        summary["stage1_debug_dir"] = str((output_dir / "stage1_debug").resolve())
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print(json.dumps(summary, indent=2, ensure_ascii=False))
