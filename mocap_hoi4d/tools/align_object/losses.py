@@ -8,12 +8,14 @@ class LossWeights:
     def __init__(
         self,
         w_icp: float,
+        w_icp_visible_to_obs: float,
         w_rgb: float,
         w_sil: float,
         w_smooth_trans: float,
         w_smooth_rot: float,
     ) -> None:
         self.w_icp = float(w_icp)
+        self.w_icp_visible_to_obs = float(w_icp_visible_to_obs)
         self.w_rgb = float(w_rgb)
         self.w_sil = float(w_sil)
         self.w_smooth_trans = float(w_smooth_trans)

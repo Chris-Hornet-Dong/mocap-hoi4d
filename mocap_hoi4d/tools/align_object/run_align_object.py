@@ -59,6 +59,8 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--stage2-iters", type=int, default=80)
     parser.add_argument("--stage2-lr", type=float, default=8e-3)
+    parser.add_argument("--stage2-icp-only", action="store_true", help="stage2 仅使用ICP(+时序平滑)优化，不使用可微渲染损失")
+    parser.add_argument("--icp-resample-interval", type=int, default=20, help="所有stage中，ICP点采样更新间隔（迭代步）")
 
     parser.add_argument("--stage3-num-frames", type=int, default=5)
     parser.add_argument("--stage3-iters", type=int, default=120)
@@ -69,8 +71,10 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--mesh-surface-samples", type=int, default=3500)
     parser.add_argument("--icp-max-obs-points", type=int, default=2500)
+    parser.add_argument("--render-mesh-max-vertices", type=int, default=3000, help="可微渲染使用的简化mesh最大顶点数；<=0表示不简化")
 
     parser.add_argument("--w-icp", type=float, default=1.0)
+    parser.add_argument("--w-icp-visible-to-obs", type=float, default=1.0, help="可见表面点到观测点云的ICP损失权重")
     parser.add_argument("--w-rgb", type=float, default=0.25)
     parser.add_argument("--w-sil", type=float, default=0.8)
     parser.add_argument("--w-smooth-trans", type=float, default=4.0)
@@ -131,6 +135,8 @@ def main() -> None:
         stage1_lr=float(args.stage1_lr),
         stage2_iters=int(args.stage2_iters),
         stage2_lr=float(args.stage2_lr),
+        stage2_icp_only=bool(args.stage2_icp_only),
+        icp_resample_interval=max(1, int(args.icp_resample_interval)),
         stage3_num_frames=int(args.stage3_num_frames),
         stage3_iters=int(args.stage3_iters),
         stage3_lr=float(args.stage3_lr),
@@ -138,7 +144,9 @@ def main() -> None:
         run_stages=run_stages,
         mesh_surface_samples=int(args.mesh_surface_samples),
         icp_max_obs_points=int(args.icp_max_obs_points),
+        render_mesh_max_vertices=int(args.render_mesh_max_vertices),
         w_icp=float(args.w_icp),
+        w_icp_visible_to_obs=float(args.w_icp_visible_to_obs),
         w_rgb=float(args.w_rgb),
         w_sil=float(args.w_sil),
         w_smooth_trans=float(args.w_smooth_trans),
