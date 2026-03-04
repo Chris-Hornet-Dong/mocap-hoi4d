@@ -1,0 +1,1044 @@
+"""Joint optimizer for SMPL human parameters and object poses with contact
+and penetration constraints.
+
+Given pre-aligned SMPL parameters and pre-aligned object poses (4x4 txt from
+FoundationPose), jointly refine them so that:
+  1. Both still match the observed depths and masks.
+  2. The contactable regions of human and object stay close (contact loss).
+  3. The two meshes do not interpenetrate (penetration loss).
+  4. Temporal smoothness is maintained.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import smplx
+import torch
+from tqdm import trange
+
+from .contact_utils import (
+    ContactIndices,
+    contact_loss,
+    extract_contact_vertex_indices,
+    penetration_loss,
+)
+
+_FRAME_RE = re.compile(r"(frame_)?(\d+)")
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ContactOptConfig:
+    smpl_params_file: str = ""
+    smpl_model_path: str = ""
+    object_pose_dir: str = ""
+    object_mesh_file: str = ""
+    human_contact_mesh: str = ""
+    object_contact_mesh: str = ""
+    depth_dir: str = ""
+    human_mask_dir: str = ""
+    object_mask_dir: str = ""
+    frames_dir: str = ""
+    output_dir: str = ""
+
+    smpl_model_type: str = "smplx"
+    gender: str = "neutral"
+    model_ext: str = "npz"
+    num_betas: int = 10
+    use_pca: bool = False
+    flat_hand_mean: bool = False
+
+    num_iters: int = 150
+
+    lr_smpl_transl: float = 3e-3
+    lr_smpl_orient: float = 1e-3
+    lr_smpl_pose: float = 5e-4
+    lr_obj_transl: float = 3e-3
+    lr_obj_rot: float = 1e-3
+
+    w_depth_human: float = 1.0
+    w_depth_object: float = 1.0
+    w_contact: float = 0.5
+    w_penetration: float = 1.0
+    w_smpl_pose_reg: float = 0.01
+    w_obj_pose_reg: float = 0.01
+    w_temporal_smpl: float = 0.5
+    w_temporal_obj: float = 0.5
+
+    contact_threshold: float = 0.03
+    penetration_samples: int = 4000
+    max_depth_points: int = 3000
+
+    device: str = "cuda"
+    render_preview: bool = True
+    preview_fps: int = 30
+    debug_first_frame: bool = False
+    debug_iter_interval: int = 5
+
+
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
+
+def _parse_frame_idx(name: str) -> int | None:
+    m = _FRAME_RE.search(name)
+    if m:
+        return int(m.group(2))
+    return None
+
+
+def _denormalize_intrinsics(norm_K: np.ndarray, h: int, w: int):
+    k = norm_K.reshape(3, 3).astype(np.float64)
+    k[0, 0] *= w
+    k[0, 2] *= w
+    k[1, 1] *= h
+    k[1, 2] *= h
+    return np.array([[k[0, 0], 0.0, k[0, 2]],
+                     [0.0, k[1, 1], k[1, 2]],
+                     [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def load_depth_and_intrinsics(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    data = np.load(path)
+    depth = data["depth"]
+    if "intrinsics_denormalized" in data:
+        K = data["intrinsics_denormalized"]
+    elif "intrinsics" in data:
+        h, w = depth.shape[:2]
+        K = _denormalize_intrinsics(data["intrinsics"], h, w)
+    else:
+        raise ValueError(f"No intrinsics in {path}")
+    return depth, K
+
+
+def depth_mask_to_points(depth, mask, K):
+    """Convert masked depth to 3D points in OpenGL convention (y-up, z-backward)."""
+    d = depth.copy()
+    valid = (mask > 0) & (d > 1e-6)
+    vs, us = np.where(valid)
+    z = d[vs, us].astype(np.float64).reshape(-1)
+    x = (us.astype(np.float64) - K[0, 2]) * z / K[0, 0]
+    y = (vs.astype(np.float64) - K[1, 2]) * z / K[1, 1]
+    pts = np.stack([x, y, z], axis=-1)
+    # Camera convention (y-down, z-forward) -> OpenGL (y-up, z-backward)
+    pts[:, 1] *= -1
+    pts[:, 2] *= -1
+    return pts
+
+
+def scan_dir(directory, pattern, suffixes: tuple[str, ...]) -> dict[int, Path]:
+    out = {}
+    for p in Path(directory).glob(pattern):
+        if p.suffix.lower() not in suffixes:
+            continue
+        idx = _parse_frame_idx(p.stem)
+        if idx is not None:
+            out[idx] = p
+    return out
+
+
+def load_smpl_params(npz_path) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    loaded = np.load(npz_path, allow_pickle=True)
+    params = {k: loaded[k] for k in loaded}
+
+    # Determine num_frames
+    num_frames = None
+    for k in ("frame_names", "frame_indices"):
+        if k in params:
+            num_frames = len(params[k])
+            break
+    if num_frames is None:
+        for k, v in params.items():
+            if hasattr(v, "shape") and len(v.shape) >= 1 and v.dtype.kind in ("f", "i", "u"):
+                num_frames = v.shape[0]
+                break
+    if num_frames is None:
+        raise ValueError(f"Cannot infer frame count from {npz_path}")
+
+    if "frame_indices" in params:
+        frame_indices = params["frame_indices"].astype(np.int32)
+    else:
+        frame_indices = np.arange(num_frames, dtype=np.int32)
+
+    return params, frame_indices
+
+
+def load_object_poses(pose_dir) -> tuple[list[np.ndarray], list[int]]:
+    pose_dir = Path(pose_dir)
+    files = sorted(pose_dir.glob("*"), key=lambda p: p.name)
+    poses = []
+    frame_ids = []
+    for p in files:
+        idx = _parse_frame_idx(p.stem)
+        if idx is None:
+            continue
+        pose = np.loadtxt(p).reshape(4, 4)
+        poses.append(pose)
+        frame_ids.append(idx)
+    return poses, frame_ids
+
+
+def _to_torch_frame(arr, device, dtype=torch.float32):
+    t = torch.as_tensor(arr[0], device=device, dtype=dtype)
+    if t.dim() == 1:
+        t = t.unsqueeze(0)
+    return t
+
+
+def build_smpl_kwargs(params, seq_i, smpl_model_type, smpl_model, device):
+    kw = {}
+    for k in ("betas", "body_pose", "global_orient", "transl"):
+        if k in params:
+            kw[k] = _to_torch_frame({0: params[k][seq_i]}, device)
+
+    if smpl_model_type == "smplx":
+        if "body_pose" in kw and kw["body_pose"].shape[-1] == 45:
+            # Full body_pose (15 joints * 3 = 45), but smplx expects 21 joints
+            pass  # smplx handles different sizes
+        for extra_key, ndim, shape in [
+            ("jaw_pose", 3, (1, 1, 3)),
+            ("leye_pose", 3, (1, 1, 3)),
+            ("reye_pose", 3, (1, 1, 3)),
+        ]:
+            if extra_key not in kw:
+                kw[extra_key] = torch.zeros(shape, device=device, dtype=torch.float32)
+
+    return kw
+
+
+def rotmat_to_axis_angle(R):
+    """Convert 3x3 rotation matrix to axis-angle (numpy)."""
+    from cv2 import Rodrigues
+    aa, _ = Rodrigues(R[:3, :3].astype(np.float64))
+    return aa.reshape(3)
+
+
+def axis_angle_to_rotmat_torch(aa):
+    """Convert axis-angle (3,) to 3x3 rotation matrix (torch, differentiable)."""
+    angle = aa.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    axis = aa / angle.clamp(min=1e-8)
+
+    K = torch.zeros(3, 3, device=aa.device, dtype=aa.dtype)
+    K[0, 1] = -axis[2]
+    K[0, 2] = axis[1]
+    K[1, 0] = axis[2]
+    K[1, 2] = -axis[0]
+    K[2, 0] = -axis[1]
+    K[2, 1] = axis[0]
+
+    I = torch.eye(3, device=aa.device, dtype=aa.dtype)
+    angle_s = angle.squeeze()
+    R = I + torch.sin(angle_s) * K + (1.0 - torch.cos(angle_s)) * (K @ K)
+    return R
+
+
+def cam_to_opengl(pts):
+    """Convert points from camera convention (y-down, z-forward) to OpenGL (y-up, z-backward)."""
+    out = pts.clone()
+    out[..., 1] *= -1.0
+    out[..., 2] *= -1.0
+    return out
+
+
+def transform_object_verts(canonical_verts, pose_4x4, device):
+    """Transform canonical object vertices by a 4x4 pose, returning OpenGL coords."""
+    R = pose_4x4[:3, :3]
+    t = pose_4x4[:3, 3]
+
+    verts_t = torch.as_tensor(canonical_verts, device=device, dtype=torch.float32)
+    R_t = torch.as_tensor(R, device=device, dtype=torch.float32)
+    t_t = torch.as_tensor(t, device=device, dtype=torch.float32)
+
+    transformed = verts_t @ R_t.T + t_t
+    # Camera convention -> OpenGL convention
+    transformed = cam_to_opengl(transformed)
+    return transformed
+
+
+# ---------------------------------------------------------------------------
+# Main optimizer class
+# ---------------------------------------------------------------------------
+
+class ContactOptimizer:
+
+    def __init__(self, cfg: ContactOptConfig) -> None:
+        self.cfg = cfg
+        self.device = cfg.device
+
+        # Build SMPL model
+        self.smpl_model = smplx.create(
+            model_path=cfg.smpl_model_path,
+            model_type=cfg.smpl_model_type,
+            gender=cfg.gender,
+            ext=cfg.model_ext,
+            num_betas=cfg.num_betas,
+            use_pca=cfg.use_pca,
+            flat_hand_mean=cfg.flat_hand_mean,
+        ).to(self.device)
+
+        self.smpl_faces = torch.as_tensor(
+            np.asarray(self.smpl_model.faces, dtype=np.int64),
+            device=self.device, dtype=torch.long,
+        )
+
+        # Load SMPL params
+        self.smpl_params, self.frame_indices = load_smpl_params(
+            Path(cfg.smpl_params_file)
+        )
+        self.num_frames = len(self.frame_indices)
+
+        # Load object mesh
+        import trimesh
+        self.obj_canonical_mesh = trimesh.load(
+            cfg.object_mesh_file, force="mesh", process=False,
+        )
+        self.obj_canonical_verts = np.asarray(
+            self.obj_canonical_mesh.vertices, dtype=np.float32,
+        )
+        self.obj_faces = torch.as_tensor(
+            np.asarray(self.obj_canonical_mesh.faces, dtype=np.int64),
+            device=self.device, dtype=torch.long,
+        )
+
+        # Load object poses
+        self.obj_poses, self.obj_frame_ids = load_object_poses(cfg.object_pose_dir)
+        self.obj_frame_id_to_idx = {fid: i for i, fid in enumerate(self.obj_frame_ids)}
+
+        # Contact meshes — per-hand indices
+        human_contact_mesh = trimesh.load(
+            cfg.human_contact_mesh, force="mesh", process=False,
+        )
+        self.human_contact_ci = extract_contact_vertex_indices(human_contact_mesh)
+        print(
+            f"Human contact vertices: right={len(self.human_contact_ci.right)}"
+            f", left={len(self.human_contact_ci.left)}"
+            f", total={len(self.human_contact_ci.all)}"
+        )
+
+        object_contact_mesh = trimesh.load(
+            cfg.object_contact_mesh, force="mesh", process=False,
+        )
+        self.object_contact_ci = extract_contact_vertex_indices(object_contact_mesh)
+        print(
+            f"Object contact vertices: right={len(self.object_contact_ci.right)}"
+            f", left={len(self.object_contact_ci.left)}"
+            f", total={len(self.object_contact_ci.all)}"
+        )
+
+        # Torch index tensors for per-hand contact
+        self.human_contact_idx_right = torch.as_tensor(
+            self.human_contact_ci.right, device=self.device, dtype=torch.long,
+        )
+        self.human_contact_idx_left = torch.as_tensor(
+            self.human_contact_ci.left, device=self.device, dtype=torch.long,
+        )
+        self.human_contact_idx_all = torch.as_tensor(
+            self.human_contact_ci.all, device=self.device, dtype=torch.long,
+        )
+        self.object_contact_idx_right = torch.as_tensor(
+            self.object_contact_ci.right, device=self.device, dtype=torch.long,
+        )
+        self.object_contact_idx_left = torch.as_tensor(
+            self.object_contact_ci.left, device=self.device, dtype=torch.long,
+        )
+        self.object_contact_idx_all = torch.as_tensor(
+            self.object_contact_ci.all, device=self.device, dtype=torch.long,
+        )
+
+        # Load depth maps and masks
+        self.depth_map = scan_dir(cfg.depth_dir, "frame_*.npz", (".npz",))
+        self.human_mask_map = scan_dir(cfg.human_mask_dir, "*", (".png", ".jpg", ".jpeg"))
+        self.object_mask_map = scan_dir(cfg.object_mask_dir, "*", (".png", ".jpg", ".jpeg"))
+
+        self._renderer = None
+
+        # Frames directory for preview / debug
+        self._frames_dir = Path(cfg.frames_dir) if cfg.frames_dir else None
+
+    # ------------------------------------------------------------------
+    # Depth helpers
+    # ------------------------------------------------------------------
+
+    def _load_frame_depth_points(
+        self, frame_idx: int, mask_map: dict[int, Path],
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Load depth point cloud for a frame given a mask directory."""
+        if frame_idx not in self.depth_map or frame_idx not in mask_map:
+            return None, None
+
+        depth, K = load_depth_and_intrinsics(self.depth_map[frame_idx])
+        mask = cv2.imread(str(mask_map[frame_idx]), cv2.IMREAD_UNCHANGED)
+        if mask is None:
+            return None, None
+        if mask.ndim == 3:
+            mask = mask[..., 0]
+
+        pts = depth_mask_to_points(depth, mask, K)
+        return pts, K
+
+    def _subsample_points(
+        self, pts: torch.Tensor, max_pts: int,
+    ) -> torch.Tensor:
+        if pts.shape[0] > max_pts:
+            idx = torch.randperm(pts.shape[0], device=pts.device)[:max_pts]
+            return pts[idx]
+        return pts
+
+    # ------------------------------------------------------------------
+    # Renderer helpers
+    # ------------------------------------------------------------------
+
+    def _get_renderer(self, focal: float, faces: np.ndarray):
+        if self._renderer is None:
+            from GVHMR.gvhmr.utils.renderer import Renderer
+            self._renderer = Renderer(focal_length=focal, faces=faces)
+        return self._renderer
+
+    def _project_points_to_image(
+        self, pts_opengl: np.ndarray, K: np.ndarray,
+    ) -> np.ndarray:
+        """Project 3D points (OpenGL convention) to 2D pixel coords.
+
+        OpenGL: y-up, z-backward -> camera: y-down, z-forward (flip y, z).
+        """
+        pts = pts_opengl.copy()
+        pts[:, 1] *= -1.0
+        pts[:, 2] *= -1.0
+
+        z = pts[:, 2].clip(min=1e-06)
+        u = pts[:, 0] * K[0, 0] / z + K[0, 2]
+        v = pts[:, 1] * K[1, 1] / z + K[1, 2]
+        coords = np.stack([u, v], axis=-1).astype(np.int32)
+        # Mark behind-camera points
+        coords[pts_opengl[:, 2] > 1.0] = -9999
+        return coords
+
+    # ------------------------------------------------------------------
+    # Debug / preview rendering
+    # ------------------------------------------------------------------
+
+    def _render_debug_iteration(
+        self,
+        frame_bgr: np.ndarray,
+        K: np.ndarray,
+        human_verts: torch.Tensor,
+        obj_verts: torch.Tensor | None,
+        human_pts_t: torch.Tensor | None,
+        obj_pts_t: torch.Tensor | None,
+        loss_log: dict[str, float],
+        iteration: int,
+        debug_dir: Path,
+    ) -> None:
+        """Render a detailed debug image for a single optimization iteration.
+
+        Shows:
+        - Original RGB frame
+        - Projected human mesh (blue) and object mesh (green) wireframe
+        - Human contact vertices (red circles)
+        - Object contact vertices (magenta circles)
+        - Human depth points (cyan dots)
+        - Object depth points (yellow dots)
+        - Lines connecting closest contact pairs
+        - Loss values as text overlay
+        """
+        h, w = frame_bgr.shape[:2]
+        canvas = frame_bgr.copy()
+
+        # Project human vertices
+        hv_np = human_verts.detach().cpu().numpy()
+        hv_2d = self._project_points_to_image(hv_np, K)
+
+        # Draw human wireframe (brown-blue)
+        human_faces_np = np.asarray(self.smpl_model.faces, dtype=np.int32)
+        edges = np.vstack([
+            human_faces_np[:, [0, 1]],
+            human_faces_np[:, [1, 2]],
+            human_faces_np[:, [0, 2]],
+        ])
+        edges = np.unique(np.sort(edges, axis=1), axis=0)
+        # Subsample edges for speed
+        idx = np.linspace(0, len(edges) - 1, 3000).astype(int)
+        for i0, i1 in edges[idx]:
+            p0 = hv_2d[i0]
+            p1 = hv_2d[i1]
+            if p0[0] < -100 or p1[0] < -100:
+                continue
+            cv2.line(canvas, tuple(p0), tuple(p1), (200, 150, 100), 1, cv2.LINE_AA)
+
+        # Project & draw object wireframe
+        if obj_verts is not None:
+            ov_np = obj_verts.detach().cpu().numpy()
+            ov_2d = self._project_points_to_image(ov_np, K)
+            obj_faces_np = np.asarray(self.obj_canonical_mesh.faces, dtype=np.int32)
+            o_edges = np.vstack([
+                obj_faces_np[:, [0, 1]],
+                obj_faces_np[:, [1, 2]],
+                obj_faces_np[:, [0, 2]],
+            ])
+            o_edges = np.unique(np.sort(o_edges, axis=1), axis=0)
+            idx = np.linspace(0, len(o_edges) - 1, 3000).astype(int)
+            for i0, i1 in o_edges[idx]:
+                p0 = ov_2d[i0]
+                p1 = ov_2d[i1]
+                if p0[0] < -100 or p1[0] < -100:
+                    continue
+                cv2.line(canvas, tuple(p0), tuple(p1), (0, 180, 0), 1, cv2.LINE_AA)
+
+        # Draw depth points
+        if human_pts_t is not None:
+            hp_np = human_pts_t.detach().cpu().numpy()
+            hp_2d = self._project_points_to_image(hp_np, K)
+            for pt in hp_2d:
+                if pt[0] < -100:
+                    continue
+                cv2.circle(canvas, tuple(pt), 1, (255, 255, 0), -1)
+
+        if obj_pts_t is not None:
+            op_np = obj_pts_t.detach().cpu().numpy()
+            op_2d = self._project_points_to_image(op_np, K)
+            for pt in op_2d:
+                if pt[0] < -100:
+                    continue
+                cv2.circle(canvas, tuple(pt), 1, (0, 255, 255), -1)
+
+        # Draw per-hand contact vertices
+        # Right hand (human=red, object=dark-red)
+        h_right_idx = self.human_contact_ci.right
+        h_left_idx = self.human_contact_ci.left
+
+        if len(h_right_idx) > 0:
+            h_right_2d = hv_2d[h_right_idx]
+            for pt in h_right_2d:
+                if pt[0] >= 0:
+                    cv2.circle(canvas, tuple(pt), 3, (0, 0, 255), -1)
+
+        if len(h_left_idx) > 0:
+            h_left_2d = hv_2d[h_left_idx]
+            for pt in h_left_2d:
+                if pt[0] >= 0:
+                    cv2.circle(canvas, tuple(pt), 3, (0, 255, 0), -1)
+
+        if obj_verts is not None:
+            o_right_idx = self.object_contact_ci.right
+            o_left_idx = self.object_contact_ci.left
+
+            if len(o_right_idx) > 0:
+                o_right_2d = ov_2d[o_right_idx]
+                for pt in o_right_2d:
+                    if pt[0] >= 0:
+                        cv2.circle(canvas, tuple(pt), 3, (0, 0, 180), -1)
+
+            if len(o_left_idx) > 0:
+                o_left_2d = ov_2d[o_left_idx]
+                for pt in o_left_2d:
+                    if pt[0] >= 0:
+                        cv2.circle(canvas, tuple(pt), 3, (0, 180, 0), -1)
+
+            # Draw contact lines between closest pairs (per hand)
+            from scipy.spatial.distance import cdist as cdist
+
+            def _draw_contact_lines(h_idx, o_idx, line_color_ok, line_color_far):
+                if len(h_idx) == 0 or len(o_idx) == 0:
+                    return
+                h_pts = hv_np[h_idx]
+                o_pts = ov_np[o_idx]
+                h_proj = hv_2d[h_idx]
+                o_proj = ov_2d[o_idx]
+                dists = cdist(h_pts, o_pts)
+                nearest_o = dists.argmin(axis=1)
+                for i in range(min(len(h_idx), 10)):
+                    j = nearest_o[i]
+                    pa = h_proj[i]
+                    pb = o_proj[j]
+                    if pa[0] < -100 or pb[0] < -100:
+                        continue
+                    d = dists[i, j]
+                    color = line_color_ok if d < 0.3 else line_color_far
+                    cv2.line(canvas, tuple(pa), tuple(pb), color, 1, cv2.LINE_AA)
+
+            _draw_contact_lines(
+                h_right_idx, o_right_idx,
+                line_color_ok=(128, 128, 255),
+                line_color_far=(255, 255, 255),
+            )
+            _draw_contact_lines(
+                h_left_idx, o_left_idx,
+                line_color_ok=(128, 255, 128),
+                line_color_far=(255, 255, 255),
+            )
+
+        # Text overlay — iteration number
+        y_off = 20
+        cv2.putText(canvas, f"Iter {iteration}", (10, y_off),
+                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
+
+        # Loss values
+        y_off += 25
+        for k, v in loss_log.items():
+            cv2.putText(canvas, f"{k}: {v:.4f}", (10, y_off),
+                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+            y_off += 18
+
+        # Legend
+        lx = 10
+        ly = 220
+        legend = (
+            ("Human mesh", (200, 150, 100)),
+            ("Object mesh", (0, 180, 0)),
+            ("Human R-hand", (0, 0, 255)),
+            ("Human L-hand", (0, 255, 0)),
+            ("Object R-contact", (0, 0, 180)),
+            ("Object L-contact", (0, 180, 0)),
+            ("Depth (human)", (255, 255, 0)),
+            ("Depth (object)", (0, 255, 255)),
+        )
+        for label, color in legend:
+            cv2.circle(canvas, (lx, ly), 5, color, -1)
+            cv2.putText(canvas, label, (lx + 12, ly + 5),
+                         cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
+            ly += 18
+
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(debug_dir / f"iter_{iteration:04d}.png"), canvas)
+
+    def _render_frame_preview(
+        self,
+        out_params: dict[str, np.ndarray],
+        seq_i: int,
+        frame_idx: int,
+        obj_poses: list[np.ndarray],
+        preview_dir: Path,
+    ) -> None:
+        """Render a single frame preview image using pyrender overlay."""
+        try:
+            frame_path = _find_frame_image(self._frames_dir, frame_idx)
+            if frame_path is None:
+                return
+            frame_bgr = cv2.imread(str(frame_path))
+            if frame_bgr is None:
+                return
+
+            h, w = frame_bgr.shape[:2]
+
+            _, K = load_depth_and_intrinsics(self.depth_map[frame_idx])
+            focal = 0.5 * (K[0, 0] + K[1, 1])
+
+            # Build SMPL verts
+            with torch.no_grad():
+                kw = build_smpl_kwargs(
+                    out_params, seq_i, self.cfg.smpl_model_type,
+                    self.smpl_model, self.cfg.device,
+                )
+                human_verts = self.smpl_model(**kw).vertices[0].cpu().numpy().astype(np.float64)
+
+            human_faces = np.asarray(self.smpl_model.faces, dtype=np.int32)
+
+            # Convert from OpenGL to camera convention for rendering
+            render_verts = human_verts.copy()
+            render_verts[:, 1] *= -1.0
+            render_verts[:, 2] *= -1.0
+
+            renderer = self._get_renderer(focal, human_faces)
+            render_res = renderer(
+                render_verts[np.newaxis],
+                K[np.newaxis],
+                (h, w),
+                mesh_base_color=(0.65098039, 0.74117647, 0.85882353),
+                scene_bg_color=(1, 1, 1),
+            )
+            overlay = (render_res[0] * 255.0).clip(0, 255).astype(np.uint8)
+
+            # Blend with original frame
+            mask = (overlay != 255).any(axis=-1)
+            blended = frame_bgr.copy()
+            blended[mask] = overlay[mask]
+
+            preview_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(
+                str(preview_dir / f"frame_{frame_idx:06d}.png"), blended,
+            )
+        except Exception as e:
+            print(f"  [preview] pyrender failed for frame {frame_idx}: {e}")
+
+    # ------------------------------------------------------------------
+    # Main optimization loop
+    # ------------------------------------------------------------------
+
+    def optimize(self) -> tuple[dict[str, np.ndarray], list[np.ndarray]]:
+        """Run joint optimization for all frames.
+
+        Returns:
+            Updated SMPL params dict and list of optimized 4x4 object poses.
+        """
+        cfg = self.cfg
+        output_dir = Path(cfg.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        preview_dir = output_dir / "preview_frames"
+
+        # Remove stale preview frames
+        stale = sorted(preview_dir.glob("frame_*.png")) if preview_dir.exists() else []
+        for p in stale:
+            p.unlink()
+
+        # Copy params so we can mutate
+        out_params = {k: v.copy() if isinstance(v, np.ndarray) else v
+                      for k, v in self.smpl_params.items()}
+        obj_aa_list = []
+        obj_trans_list = []
+
+        for pose in self.obj_poses:
+            R = pose[:3, :3]
+            t = pose[:3, 3]
+            aa = rotmat_to_axis_angle(R)
+            obj_aa_list.append(aa)
+            obj_trans_list.append(t.copy())
+
+        prev_smpl_transl = None
+        prev_obj_trans = None
+
+        for seq_i in range(self.num_frames):
+            frame_idx = int(self.frame_indices[seq_i])
+
+            # SMPL parameters for this frame — make differentiable
+            smpl_transl = torch.tensor(
+                out_params["transl"][seq_i:seq_i+1], device=cfg.device,
+                dtype=torch.float32, requires_grad=True,
+            )
+            smpl_orient = torch.tensor(
+                out_params["global_orient"][seq_i:seq_i+1], device=cfg.device,
+                dtype=torch.float32, requires_grad=True,
+            )
+            smpl_pose = torch.tensor(
+                out_params["body_pose"][seq_i:seq_i+1], device=cfg.device,
+                dtype=torch.float32, requires_grad=True,
+            )
+
+            # Object parameters
+            obj_map_idx = self.obj_frame_id_to_idx.get(frame_idx)
+            if obj_map_idx is not None:
+                obj_trans = torch.tensor(
+                    obj_trans_list[obj_map_idx], device=cfg.device,
+                    dtype=torch.float32, requires_grad=True,
+                )
+                obj_aa = torch.tensor(
+                    obj_aa_list[obj_map_idx], device=cfg.device,
+                    dtype=torch.float32, requires_grad=True,
+                )
+            else:
+                obj_trans = None
+                obj_aa = None
+
+            # Optimizer
+            opt_params = [
+                {"params": smpl_transl, "lr": cfg.lr_smpl_transl},
+                {"params": smpl_orient, "lr": cfg.lr_smpl_orient},
+                {"params": smpl_pose, "lr": cfg.lr_smpl_pose},
+            ]
+            if obj_trans is not None:
+                opt_params.append({"params": obj_trans, "lr": cfg.lr_obj_transl})
+                opt_params.append({"params": obj_aa, "lr": cfg.lr_obj_rot})
+
+            optimizer = torch.optim.Adam(opt_params)
+
+            # Load depth points for this frame
+            human_depth_pts, K = self._load_frame_depth_points(
+                frame_idx, self.human_mask_map,
+            )
+            obj_depth_pts, _ = self._load_frame_depth_points(
+                frame_idx, self.object_mask_map,
+            )
+
+            # Load frame image for debug
+            frame_bgr = None
+            if cfg.debug_first_frame and seq_i == 0 and self._frames_dir is not None:
+                frame_path = _find_frame_image(self._frames_dir, frame_idx)
+                if frame_path is not None:
+                    frame_bgr = cv2.imread(str(frame_path))
+
+            desc = f"Frame {seq_i}/{self.num_frames}"
+
+            # Debug dir
+            debug_dir = None
+            if cfg.debug_first_frame and seq_i == 0:
+                debug_dir = output_dir / "debug_iterations"
+                # Remove old debug images
+                for p in sorted(debug_dir.glob("iter_*.png")) if debug_dir.exists() else []:
+                    p.unlink()
+
+            # Initial SMPL pose for regularization
+            smpl_orient_init = smpl_orient.detach().clone()
+            smpl_pose_init = smpl_pose.detach().clone()
+
+            # Initial object params for regularization
+            if obj_trans is not None:
+                obj_trans_init = obj_trans.detach().clone()
+                obj_aa_init = obj_aa.detach().clone()
+
+            # Construct human faces for penetration
+            human_faces = self.smpl_faces
+
+            for it in trange(cfg.num_iters, desc=desc, leave=False):
+                optimizer.zero_grad()
+
+                # Forward SMPL
+                kw = build_smpl_kwargs(
+                    out_params, seq_i, cfg.smpl_model_type,
+                    self.smpl_model, cfg.device,
+                )
+                kw["transl"] = smpl_transl
+                kw["global_orient"] = smpl_orient
+                kw["body_pose"] = smpl_pose
+                human_verts = self.smpl_model(**kw).vertices[0]
+
+                # Forward object
+                obj_verts = None
+                if obj_trans is not None:
+                    R_obj = axis_angle_to_rotmat_torch(obj_aa)
+                    obj_verts_can = torch.as_tensor(
+                        self.obj_canonical_verts, device=cfg.device,
+                        dtype=torch.float32,
+                    )
+                    obj_verts_cam = obj_verts_can @ R_obj.T + obj_trans
+                    obj_verts = cam_to_opengl(obj_verts_cam)
+
+                # ---- Losses ----
+                loss = torch.tensor(0.0, device=cfg.device)
+                loss_log = {}
+
+                # 1. Depth losses
+                if human_depth_pts is not None and cfg.w_depth_human > 0:
+                    hpts = torch.as_tensor(
+                        human_depth_pts, device=cfg.device, dtype=torch.float32,
+                    )
+                    hpts = self._subsample_points(hpts, cfg.max_depth_points)
+                    d_human = torch.cdist(
+                        human_verts.unsqueeze(0), hpts.unsqueeze(0),
+                    ).squeeze(0).min(dim=1).values.mean()
+                    loss = loss + cfg.w_depth_human * d_human
+                    loss_log["dH"] = d_human.item()
+
+                if obj_verts is not None and obj_depth_pts is not None and cfg.w_depth_object > 0:
+                    opts = torch.as_tensor(
+                        obj_depth_pts, device=cfg.device, dtype=torch.float32,
+                    )
+                    opts = self._subsample_points(opts, cfg.max_depth_points)
+                    d_obj = torch.cdist(
+                        obj_verts.unsqueeze(0), opts.unsqueeze(0),
+                    ).squeeze(0).min(dim=1).values.mean()
+                    loss = loss + cfg.w_depth_object * d_obj
+                    loss_log["dO"] = d_obj.item()
+
+                # 2. Contact loss (per-hand)
+                if obj_verts is not None and cfg.w_contact > 0:
+                    h_all = human_verts[self.human_contact_idx_all]
+                    o_all = obj_verts[self.object_contact_idx_all]
+                    h_right = human_verts[self.human_contact_idx_right]
+                    h_left = human_verts[self.human_contact_idx_left]
+                    o_right = obj_verts[self.object_contact_idx_right]
+                    o_left = obj_verts[self.object_contact_idx_left]
+
+                    l_contact = contact_loss(
+                        h_all, o_all,
+                        threshold=cfg.contact_threshold,
+                        human_right_pts=h_right,
+                        human_left_pts=h_left,
+                        object_right_pts=o_right,
+                        object_left_pts=o_left,
+                    )
+                    loss = loss + cfg.w_contact * l_contact
+                    loss_log["con"] = l_contact.item()
+
+                # 3. Penetration loss
+                if obj_verts is not None and cfg.w_penetration > 0:
+                    l_pen = penetration_loss(
+                        human_verts, obj_verts,
+                        human_faces, self.obj_faces,
+                        sample_count=cfg.penetration_samples,
+                    )
+                    loss = loss + cfg.w_penetration * l_pen
+                    loss_log["pen"] = l_pen.item()
+
+                # 4. Object pose regularization
+                if obj_trans is not None and cfg.w_obj_pose_reg > 0:
+                    l_obj_reg = (
+                        (obj_trans - obj_trans_init).pow(2).sum()
+                        + (obj_aa - obj_aa_init).pow(2).sum()
+                    )
+                    loss = loss + cfg.w_obj_pose_reg * l_obj_reg
+                    loss_log["oReg"] = l_obj_reg.item()
+
+                # 5. Object temporal smoothness
+                if obj_trans is not None and prev_obj_trans is not None and cfg.w_temporal_obj > 0:
+                    l_obj_tmp = (obj_trans - prev_obj_trans).pow(2).sum()
+                    loss = loss + cfg.w_temporal_obj * l_obj_tmp
+                    loss_log["oTmp"] = l_obj_tmp.item()
+
+                # 6. SMPL pose regularization
+                if cfg.w_smpl_pose_reg > 0:
+                    l_smpl_reg = torch.tensor(0.0, device=cfg.device)
+                    for pk in ("global_orient", "body_pose"):
+                        if pk == "global_orient":
+                            l_smpl_reg = l_smpl_reg + (smpl_orient - smpl_orient_init).pow(2).sum()
+                        else:
+                            l_smpl_reg = l_smpl_reg + (smpl_pose - smpl_pose_init).pow(2).sum()
+                    loss = loss + cfg.w_smpl_pose_reg * l_smpl_reg
+                    loss_log["sR_"] = l_smpl_reg.item()
+
+                # 7. SMPL temporal smoothness
+                if prev_smpl_transl is not None and cfg.w_temporal_smpl > 0:
+                    l_smpl_tmp = (smpl_transl - prev_smpl_transl).pow(2).sum()
+                    loss = loss + cfg.w_temporal_smpl * l_smpl_tmp
+                    loss_log["sTmp"] = l_smpl_tmp.item()
+
+                loss_log["tot"] = loss.item()
+
+                loss.backward()
+                optimizer.step()
+
+                # Debug image
+                if (debug_dir is not None
+                        and frame_bgr is not None
+                        and it % cfg.debug_iter_interval == 0):
+                    with torch.no_grad():
+                        self._render_debug_iteration(
+                            frame_bgr, K, human_verts, obj_verts,
+                            torch.as_tensor(human_depth_pts, device=cfg.device,
+                                            dtype=torch.float32) if human_depth_pts is not None else None,
+                            torch.as_tensor(obj_depth_pts, device=cfg.device,
+                                            dtype=torch.float32) if obj_depth_pts is not None else None,
+                            loss_log, it, debug_dir,
+                        )
+
+            # Store optimised values back
+            out_params["transl"][seq_i] = smpl_transl.detach().cpu().numpy().squeeze()
+            out_params["global_orient"][seq_i] = smpl_orient.detach().cpu().numpy().squeeze()
+            out_params["body_pose"][seq_i] = smpl_pose.detach().cpu().numpy().squeeze()
+
+            if obj_map_idx is not None:
+                R_opt = axis_angle_to_rotmat_torch(obj_aa).detach().cpu().numpy()
+                t_opt = obj_trans.detach().cpu().numpy()
+                pose_4x4 = np.eye(4)
+                pose_4x4[:3, :3] = R_opt
+                pose_4x4[:3, 3] = t_opt
+                self.obj_poses[obj_map_idx] = pose_4x4
+                obj_trans_list[obj_map_idx] = t_opt.copy()
+                obj_aa_list[obj_map_idx] = rotmat_to_axis_angle(R_opt)
+
+            prev_smpl_transl = smpl_transl.detach().clone()
+            if obj_trans is not None:
+                prev_obj_trans = obj_trans.detach().clone()
+
+            # Preview
+            if cfg.render_preview:
+                self._render_frame_preview(
+                    out_params, seq_i, frame_idx, self.obj_poses, preview_dir,
+                )
+
+        return out_params, self.obj_poses
+
+    # ------------------------------------------------------------------
+    # Save results
+    # ------------------------------------------------------------------
+
+    def save_results(
+        self,
+        out_params: dict[str, np.ndarray],
+        obj_poses: list[np.ndarray],
+    ) -> None:
+        """Save optimised SMPL params and object poses."""
+        output_dir = Path(self.cfg.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # SMPL params
+        save_dict = dict(out_params)
+        save_dict["frame_indices"] = self.frame_indices
+        smpl_out = output_dir / "smpl_params_optimized.npz"
+        np.savez_compressed(str(smpl_out), **save_dict)
+        print(f"Saved optimized SMPL params: {smpl_out}")
+
+        # Object poses
+        pose_out_dir = output_dir / "object_poses"
+        pose_out_dir.mkdir(parents=True, exist_ok=True)
+        for i, (pose, fid) in enumerate(zip(obj_poses, self.obj_frame_ids)):
+            np.savetxt(str(pose_out_dir / f"{fid:06d}.txt"), pose, fmt="%.10f")
+        print(f"Saved {len(obj_poses)} object poses to {pose_out_dir}")
+
+        # Export posed meshes
+        mesh_out_dir = output_dir / "posed_object_meshes"
+        mesh_out_dir.mkdir(parents=True, exist_ok=True)
+        for i, (pose, fid) in enumerate(zip(obj_poses, self.obj_frame_ids)):
+            mesh_copy = self.obj_canonical_mesh.copy()
+            mesh_copy.apply_transform(pose)
+            mesh_copy.export(str(mesh_out_dir / f"{fid:06d}.ply"), file_type="ply")
+        print(f"Exported posed meshes to {mesh_out_dir}")
+
+    # ------------------------------------------------------------------
+    # Preview video
+    # ------------------------------------------------------------------
+
+    def render_preview_video(self) -> None:
+        """Assemble per-frame preview images (already exported during optimize)
+        into an mp4 video."""
+        import subprocess
+        cfg = self.cfg
+        output_dir = Path(cfg.output_dir)
+        preview_dir = output_dir / "preview_frames"
+
+        if not preview_dir.exists():
+            print("No preview_frames directory found, skipping video assembly.")
+            return
+
+        frames = sorted(preview_dir.glob("frame_*.png"))
+        if len(frames) == 0:
+            print("No preview frame images found, skipping video assembly.")
+            return
+
+        print(f"Assembling {len(frames)} preview frames into video...")
+
+        list_file = preview_dir / "_ffmpeg_list.txt"
+        with open(list_file, "w") as f:
+            for p in frames:
+                f.write(f"file '{p.name}'\n")
+                f.write(f"duration {1.0 / cfg.preview_fps:.6f}\n")
+
+        mp4 = output_dir / "contact_opt_preview.mp4"
+        cmd = [
+            "ffmpeg", "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(list_file),
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-vsync", "vfr",
+            str(mp4),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        list_file.unlink(missing_ok=True)
+        print(f"Preview video: {mp4}")
+
+
+def _find_frame_image(frames_dir: Path | None, frame_idx: int) -> Path | None:
+    if frames_dir is None:
+        return None
+    for fmt in (
+        "{:05d}.jpg", "{:05d}.png",
+        "frame_{:05d}.jpg", "frame_{:05d}.png",
+        "{:06d}.jpg", "{:06d}.png",
+        "frame_{:06d}.jpg", "frame_{:06d}.png",
+    ):
+        p = frames_dir / fmt.format(frame_idx)
+        if p.exists():
+            return p
+    return None
