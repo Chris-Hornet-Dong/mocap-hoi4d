@@ -401,8 +401,12 @@ class ContactOptimizer:
 
     def _get_renderer(self, focal: float, faces: np.ndarray):
         if self._renderer is None:
-            from GVHMR.gvhmr.utils.renderer import Renderer
-            self._renderer = Renderer(focal_length=focal, faces=faces)
+            import importlib.util
+            renderer_path = Path(__file__).resolve().parent.parent / "tools" / "renderer.py"
+            spec = importlib.util.spec_from_file_location("_renderer_mod", str(renderer_path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self._renderer = mod.Renderer(focal_length=focal, faces=faces)
         return self._renderer
 
     def _project_points_to_image(
@@ -423,6 +427,57 @@ class ContactOptimizer:
         # Mark behind-camera points
         coords[pts_opengl[:, 2] > 1.0] = -9999
         return coords
+
+    # ------------------------------------------------------------------
+    # Per-frame mesh & pose export (called during optimization)
+    # ------------------------------------------------------------------
+
+    def _export_frame_results(
+        self,
+        out_params: dict[str, np.ndarray],
+        seq_i: int,
+        frame_idx: int,
+        obj_poses: list[np.ndarray],
+        output_dir: Path,
+    ) -> None:
+        """Export per-frame SMPL mesh, object pose, and posed object mesh
+        incrementally during optimization (like preview images)."""
+        import trimesh as _trimesh
+
+        # --- SMPL mesh ---
+        smpl_mesh_dir = output_dir / "smpl_meshes"
+        smpl_mesh_dir.mkdir(parents=True, exist_ok=True)
+
+        with torch.no_grad():
+            kw = build_smpl_kwargs(
+                out_params, seq_i, self.cfg.smpl_model_type,
+                self.smpl_model, self.cfg.device,
+            )
+            smpl_out = self.smpl_model(**kw)
+            verts = smpl_out.vertices[0].cpu().numpy()
+
+        faces = np.asarray(self.smpl_model.faces, dtype=np.int32)
+        mesh = _trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+        mesh.export(str(smpl_mesh_dir / f"{frame_idx:06d}.ply"), file_type="ply")
+
+        # --- Object pose (4x4 txt) ---
+        obj_map_idx = self.obj_frame_id_to_idx.get(frame_idx)
+        if obj_map_idx is not None:
+            pose_dir = output_dir / "object_poses"
+            pose_dir.mkdir(parents=True, exist_ok=True)
+            np.savetxt(
+                str(pose_dir / f"{frame_idx:06d}.txt"),
+                obj_poses[obj_map_idx], fmt="%.10f",
+            )
+
+            # --- Posed object mesh ---
+            obj_mesh_dir = output_dir / "posed_object_meshes"
+            obj_mesh_dir.mkdir(parents=True, exist_ok=True)
+            mesh_copy = self.obj_canonical_mesh.copy()
+            mesh_copy.apply_transform(obj_poses[obj_map_idx])
+            mesh_copy.export(
+                str(obj_mesh_dir / f"{frame_idx:06d}.ply"), file_type="ply",
+            )
 
     # ------------------------------------------------------------------
     # Debug / preview rendering
@@ -620,8 +675,11 @@ class ContactOptimizer:
         obj_poses: list[np.ndarray],
         preview_dir: Path,
     ) -> None:
-        """Render a single frame preview image using pyrender overlay."""
+        """Render a single frame preview with both SMPL and object meshes."""
         try:
+            import pyrender
+            import trimesh as _trimesh
+
             frame_path = _find_frame_image(self._frames_dir, frame_idx)
             if frame_path is None:
                 return
@@ -630,39 +688,88 @@ class ContactOptimizer:
                 return
 
             h, w = frame_bgr.shape[:2]
+            image = frame_bgr.astype(np.float32) / 255.0
 
             _, K = load_depth_and_intrinsics(self.depth_map[frame_idx])
             focal = 0.5 * (K[0, 0] + K[1, 1])
+            cx, cy = K[0, 2], K[1, 2]
 
-            # Build SMPL verts
+            # --- SMPL mesh ---
             with torch.no_grad():
                 kw = build_smpl_kwargs(
                     out_params, seq_i, self.cfg.smpl_model_type,
                     self.smpl_model, self.cfg.device,
                 )
-                human_verts = self.smpl_model(**kw).vertices[0].cpu().numpy().astype(np.float64)
+                human_verts = self.smpl_model(**kw).vertices[0].cpu().numpy()
 
             human_faces = np.asarray(self.smpl_model.faces, dtype=np.int32)
 
-            # Convert from OpenGL to camera convention for rendering
-            render_verts = human_verts.copy()
-            render_verts[:, 1] *= -1.0
-            render_verts[:, 2] *= -1.0
+            human_tm = _trimesh.Trimesh(human_verts.copy(), human_faces.copy(), process=False)
+            # SMPL verts are already in OpenGL convention (Z negative = forward).
+            # No rot180 needed for pyrender.
 
-            renderer = self._get_renderer(focal, human_faces)
-            render_res = renderer(
-                render_verts[np.newaxis],
-                K[np.newaxis],
-                (h, w),
-                mesh_base_color=(0.65098039, 0.74117647, 0.85882353),
-                scene_bg_color=(1, 1, 1),
+            human_mat = pyrender.MetallicRoughnessMaterial(
+                metallicFactor=0.0, alphaMode="OPAQUE",
+                baseColorFactor=(0.85882353, 0.74117647, 0.65098039, 1.0),
             )
-            overlay = (render_res[0] * 255.0).clip(0, 255).astype(np.uint8)
+            human_mesh = pyrender.Mesh.from_trimesh(human_tm, material=human_mat)
 
-            # Blend with original frame
-            mask = (overlay != 255).any(axis=-1)
-            blended = frame_bgr.copy()
-            blended[mask] = overlay[mask]
+            # --- Build scene ---
+            scene = pyrender.Scene(
+                bg_color=[0, 0, 0, 0.0],
+                ambient_light=(0.3, 0.3, 0.3),
+            )
+            scene.add(human_mesh, "human")
+
+            # --- Object mesh ---
+            obj_map_idx = self.obj_frame_id_to_idx.get(frame_idx)
+            if obj_map_idx is not None:
+                obj_tm = self.obj_canonical_mesh.copy()
+                obj_tm.apply_transform(obj_poses[obj_map_idx])
+                # Object pose is already in OpenCV camera space (Z forward positive).
+                # Only flip Y and Z to match pyrender's OpenGL convention (like rot180).
+                obj_verts = np.asarray(obj_tm.vertices)
+                obj_verts[:, 1] *= -1.0
+                obj_verts[:, 2] *= -1.0
+                obj_tm.vertices = obj_verts
+
+                obj_mat = pyrender.MetallicRoughnessMaterial(
+                    metallicFactor=0.0, alphaMode="OPAQUE",
+                    baseColorFactor=(0.9, 0.75, 0.5, 1.0),
+                )
+                obj_mesh = pyrender.Mesh.from_trimesh(obj_tm, material=obj_mat)
+                scene.add(obj_mesh, "object")
+
+            # --- Camera ---
+            camera = pyrender.IntrinsicsCamera(
+                fx=focal, fy=focal, cx=cx, cy=cy, zfar=1e12,
+            )
+            scene.add(camera, pose=np.eye(4))
+
+            # --- Lights ---
+            try:
+                import importlib.util as _ilu
+                _rpath = Path(__file__).resolve().parent.parent / "tools" / "renderer.py"
+                _spec = _ilu.spec_from_file_location("_renderer_mod", str(_rpath))
+                _mod = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)
+                for node in _mod.create_raymond_lights():
+                    scene.add_node(node)
+            except Exception:
+                light = pyrender.DirectionalLight(color=np.ones(3), intensity=2.0)
+                scene.add(light, pose=np.eye(4))
+
+            # --- Render ---
+            renderer = pyrender.OffscreenRenderer(
+                viewport_width=w, viewport_height=h,
+            )
+            color, _ = renderer.render(scene, flags=pyrender.RenderFlags.RGBA)
+            renderer.delete()
+
+            color = color.astype(np.float32) / 255.0
+            valid_mask = color[:, :, 3:4]
+            output_img = color[:, :, :3] * valid_mask + (1 - valid_mask) * image
+            blended = np.clip(output_img * 255.0, 0, 255).astype(np.uint8)
 
             preview_dir.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(
@@ -945,6 +1052,11 @@ class ContactOptimizer:
                 self._render_frame_preview(
                     out_params, seq_i, frame_idx, self.obj_poses, preview_dir,
                 )
+
+            # Export per-frame meshes & poses incrementally
+            self._export_frame_results(
+                out_params, seq_i, frame_idx, self.obj_poses, output_dir,
+            )
 
         return out_params, self.obj_poses
 
