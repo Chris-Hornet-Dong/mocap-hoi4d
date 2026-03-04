@@ -83,7 +83,11 @@ def _pairwise_contact_loss(
     pts_b: torch.Tensor,
     threshold: float,
 ) -> torch.Tensor:
-    """Bidirectional Chamfer-style attraction loss between two point sets."""
+    """Bidirectional Chamfer-style attraction loss between two point sets.
+
+    Uses linear distances beyond the threshold for strong, consistent gradients
+    that pull contact regions together aggressively regardless of distance.
+    """
     if pts_a.shape[0] == 0 or pts_b.shape[0] == 0:
         return torch.tensor(0.0, device=pts_a.device, dtype=pts_a.dtype)
 
@@ -91,6 +95,7 @@ def _pairwise_contact_loss(
     min_a2b = dists.min(dim=1).values
     min_b2a = dists.min(dim=0).values
 
+    # Linear penalty beyond threshold for strong, constant-magnitude gradients
     loss_a2b = torch.clamp(min_a2b - threshold, min=0.0).mean()
     loss_b2a = torch.clamp(min_b2a - threshold, min=0.0).mean()
     return loss_a2b + loss_b2a

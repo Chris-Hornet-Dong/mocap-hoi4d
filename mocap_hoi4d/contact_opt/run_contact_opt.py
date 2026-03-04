@@ -58,24 +58,38 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--flat-hand-mean", action="store_true")
 
     # Optimization
-    ap.add_argument("--num-iters", type=int, default=150)
+    ap.add_argument("--num-iters", type=int, default=300)
     ap.add_argument("--lr-smpl-transl", type=float, default=3e-3)
     ap.add_argument("--lr-smpl-orient", type=float, default=1e-3)
     ap.add_argument("--lr-smpl-pose", type=float, default=5e-4)
+    ap.add_argument("--lr-hand-pose", type=float, default=1e-2)
     ap.add_argument("--lr-obj-transl", type=float, default=3e-3)
     ap.add_argument("--lr-obj-rot", type=float, default=1e-3)
+
+    ap.add_argument("--optimize-hand-pose", action="store_true", default=True,
+                    help="Optimize SMPL-X hand pose parameters for grasping")
+    ap.add_argument("--no-optimize-hand-pose", dest="optimize_hand_pose",
+                    action="store_false")
 
     # Loss weights
     ap.add_argument("--w-depth-human", type=float, default=1.0)
     ap.add_argument("--w-depth-object", type=float, default=1.0)
-    ap.add_argument("--w-contact", type=float, default=0.5)
+    ap.add_argument("--w-contact", type=float, default=50.0)
     ap.add_argument("--w-penetration", type=float, default=1.0)
     ap.add_argument("--w-smpl-pose-reg", type=float, default=0.01)
+    ap.add_argument("--w-hand-pose-reg", type=float, default=0.001,
+                    help="Regularization weight for hand pose parameters")
+    ap.add_argument("--w-hand-pca-prior", type=float, default=5.0,
+                    help="Hand PCA prior weight (penalises out-of-PCA-subspace poses)")
+    ap.add_argument("--hand-pca-comps", type=int, default=12,
+                    help="Number of PCA components for hand prior (default: 12)")
     ap.add_argument("--w-obj-pose-reg", type=float, default=0.01)
     ap.add_argument("--w-temporal-smpl", type=float, default=0.5)
     ap.add_argument("--w-temporal-obj", type=float, default=0.5)
+    ap.add_argument("--w-temporal-obj-rot", type=float, default=0.5,
+                    help="Temporal smoothness weight for object rotation")
 
-    ap.add_argument("--contact-threshold", type=float, default=0.03,
+    ap.add_argument("--contact-threshold", type=float, default=0.005,
                     help="Contact distance threshold in meters")
     ap.add_argument("--penetration-samples", type=int, default=4000)
     ap.add_argument("--max-depth-points", type=int, default=3000)
@@ -118,16 +132,22 @@ def main() -> None:
         lr_smpl_transl=args.lr_smpl_transl,
         lr_smpl_orient=args.lr_smpl_orient,
         lr_smpl_pose=args.lr_smpl_pose,
+        lr_hand_pose=args.lr_hand_pose,
         lr_obj_transl=args.lr_obj_transl,
         lr_obj_rot=args.lr_obj_rot,
+        optimize_hand_pose=args.optimize_hand_pose,
         w_depth_human=args.w_depth_human,
         w_depth_object=args.w_depth_object,
         w_contact=args.w_contact,
         w_penetration=args.w_penetration,
         w_smpl_pose_reg=args.w_smpl_pose_reg,
+        w_hand_pose_reg=args.w_hand_pose_reg,
+        w_hand_pca_prior=args.w_hand_pca_prior,
+        hand_pca_comps=args.hand_pca_comps,
         w_obj_pose_reg=args.w_obj_pose_reg,
         w_temporal_smpl=args.w_temporal_smpl,
         w_temporal_obj=args.w_temporal_obj,
+        w_temporal_obj_rot=args.w_temporal_obj_rot,
         contact_threshold=args.contact_threshold,
         penetration_samples=args.penetration_samples,
         max_depth_points=args.max_depth_points,
@@ -151,6 +171,9 @@ def main() -> None:
     print(f"  Iterations: {cfg.num_iters}")
     print(f"  Weights: depth_h={cfg.w_depth_human}, depth_o={cfg.w_depth_object}, "
           f"contact={cfg.w_contact}, penetration={cfg.w_penetration}")
+    print(f"  Hand pose opt: {cfg.optimize_hand_pose}, "
+          f"hand_reg={cfg.w_hand_pose_reg}, hand_pca={cfg.w_hand_pca_prior} "
+          f"({cfg.hand_pca_comps} comps), contact_thresh={cfg.contact_threshold}")
     print("=" * 60)
 
     opt = ContactOptimizer(cfg)

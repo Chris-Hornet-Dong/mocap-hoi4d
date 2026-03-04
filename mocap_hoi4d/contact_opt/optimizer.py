@@ -59,24 +59,31 @@ class ContactOptConfig:
     use_pca: bool = False
     flat_hand_mean: bool = False
 
-    num_iters: int = 150
+    num_iters: int = 300
 
     lr_smpl_transl: float = 3e-3
     lr_smpl_orient: float = 1e-3
     lr_smpl_pose: float = 5e-4
+    lr_hand_pose: float = 1e-2
     lr_obj_transl: float = 3e-3
     lr_obj_rot: float = 1e-3
 
+    optimize_hand_pose: bool = True
+
     w_depth_human: float = 1.0
     w_depth_object: float = 1.0
-    w_contact: float = 0.5
+    w_contact: float = 50.0
     w_penetration: float = 1.0
     w_smpl_pose_reg: float = 0.01
+    w_hand_pose_reg: float = 0.001
+    w_hand_pca_prior: float = 5.0
+    hand_pca_comps: int = 12
     w_obj_pose_reg: float = 0.01
     w_temporal_smpl: float = 0.5
     w_temporal_obj: float = 0.5
+    w_temporal_obj_rot: float = 0.5
 
-    contact_threshold: float = 0.03
+    contact_threshold: float = 0.005
     penetration_samples: int = 4000
     max_depth_points: int = 3000
 
@@ -206,6 +213,10 @@ def build_smpl_kwargs(params, seq_i, smpl_model_type, smpl_model, device):
         if "body_pose" in kw and kw["body_pose"].shape[-1] == 45:
             # Full body_pose (15 joints * 3 = 45), but smplx expects 21 joints
             pass  # smplx handles different sizes
+        # Pass hand pose parameters if available
+        for hand_key in ("left_hand_pose", "right_hand_pose"):
+            if hand_key in params:
+                kw[hand_key] = _to_torch_frame({0: params[hand_key][seq_i]}, device)
         for extra_key, ndim, shape in [
             ("jaw_pose", 3, (1, 1, 3)),
             ("leye_pose", 3, (1, 1, 3)),
@@ -365,6 +376,51 @@ class ContactOptimizer:
 
         # Frames directory for preview / debug
         self._frames_dir = Path(cfg.frames_dir) if cfg.frames_dir else None
+
+        # Load hand PCA basis for hand pose prior regularization
+        self._hand_pca_left = None
+        self._hand_pca_right = None
+        self._hand_mean_left = None
+        self._hand_mean_right = None
+        if cfg.w_hand_pca_prior > 0 and cfg.smpl_model_type == "smplx":
+            smpl_npz = self._find_smplx_npz(cfg.smpl_model_path, cfg.gender, cfg.model_ext)
+            if smpl_npz is not None:
+                data = np.load(smpl_npz, allow_pickle=True)
+                n = cfg.hand_pca_comps
+                # Full PCA basis is [45, 45]; take first n components -> [n, 45]
+                self._hand_pca_left = torch.as_tensor(
+                    data["hands_componentsl"][:n].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                self._hand_pca_right = torch.as_tensor(
+                    data["hands_componentsr"][:n].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                self._hand_mean_left = torch.as_tensor(
+                    data["hands_meanl"].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                self._hand_mean_right = torch.as_tensor(
+                    data["hands_meanr"].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                print(f"Loaded hand PCA prior: {n} components per hand")
+            else:
+                print("WARNING: Could not find SMPLX model npz for hand PCA prior")
+
+    @staticmethod
+    def _find_smplx_npz(model_path: str, gender: str, ext: str) -> str | None:
+        """Locate the SMPLX model file for loading PCA basis."""
+        gender_map = {"neutral": "NEUTRAL", "male": "MALE", "female": "FEMALE"}
+        g = gender_map.get(gender, gender.upper())
+        candidates = [
+            Path(model_path) / "smplx" / f"SMPLX_{g}.{ext}",
+            Path(model_path) / f"SMPLX_{g}.{ext}",
+        ]
+        for c in candidates:
+            if c.exists():
+                return str(c)
+        return None
 
     # ------------------------------------------------------------------
     # Depth helpers
@@ -806,6 +862,16 @@ class ContactOptimizer:
         # Copy params so we can mutate
         out_params = {k: v.copy() if isinstance(v, np.ndarray) else v
                       for k, v in self.smpl_params.items()}
+
+        # Ensure hand pose arrays exist (initialise to zeros if missing)
+        if cfg.optimize_hand_pose and cfg.smpl_model_type == "smplx":
+            hand_pose_dim = 45  # 15 joints × 3 axis-angle (non-PCA)
+            for hk in ("left_hand_pose", "right_hand_pose"):
+                if hk not in out_params:
+                    out_params[hk] = np.zeros(
+                        (self.num_frames, hand_pose_dim), dtype=np.float32,
+                    )
+
         obj_aa_list = []
         obj_trans_list = []
 
@@ -818,6 +884,7 @@ class ContactOptimizer:
 
         prev_smpl_transl = None
         prev_obj_trans = None
+        prev_obj_aa = None
 
         for seq_i in range(self.num_frames):
             frame_idx = int(self.frame_indices[seq_i])
@@ -835,6 +902,21 @@ class ContactOptimizer:
                 out_params["body_pose"][seq_i:seq_i+1], device=cfg.device,
                 dtype=torch.float32, requires_grad=True,
             )
+
+            # Hand pose parameters (SMPL-X only)
+            left_hand_pose = None
+            right_hand_pose = None
+            if cfg.optimize_hand_pose and cfg.smpl_model_type == "smplx":
+                left_hand_pose = torch.tensor(
+                    out_params["left_hand_pose"][seq_i:seq_i+1],
+                    device=cfg.device, dtype=torch.float32,
+                    requires_grad=True,
+                )
+                right_hand_pose = torch.tensor(
+                    out_params["right_hand_pose"][seq_i:seq_i+1],
+                    device=cfg.device, dtype=torch.float32,
+                    requires_grad=True,
+                )
 
             # Object parameters
             obj_map_idx = self.obj_frame_id_to_idx.get(frame_idx)
@@ -857,6 +939,10 @@ class ContactOptimizer:
                 {"params": smpl_orient, "lr": cfg.lr_smpl_orient},
                 {"params": smpl_pose, "lr": cfg.lr_smpl_pose},
             ]
+            if left_hand_pose is not None:
+                opt_params.append({"params": left_hand_pose, "lr": cfg.lr_hand_pose})
+            if right_hand_pose is not None:
+                opt_params.append({"params": right_hand_pose, "lr": cfg.lr_hand_pose})
             if obj_trans is not None:
                 opt_params.append({"params": obj_trans, "lr": cfg.lr_obj_transl})
                 opt_params.append({"params": obj_aa, "lr": cfg.lr_obj_rot})
@@ -891,6 +977,8 @@ class ContactOptimizer:
             # Initial SMPL pose for regularization
             smpl_orient_init = smpl_orient.detach().clone()
             smpl_pose_init = smpl_pose.detach().clone()
+            left_hand_init = left_hand_pose.detach().clone() if left_hand_pose is not None else None
+            right_hand_init = right_hand_pose.detach().clone() if right_hand_pose is not None else None
 
             # Initial object params for regularization
             if obj_trans is not None:
@@ -911,6 +999,10 @@ class ContactOptimizer:
                 kw["transl"] = smpl_transl
                 kw["global_orient"] = smpl_orient
                 kw["body_pose"] = smpl_pose
+                if left_hand_pose is not None:
+                    kw["left_hand_pose"] = left_hand_pose
+                if right_hand_pose is not None:
+                    kw["right_hand_pose"] = right_hand_pose
                 human_verts = self.smpl_model(**kw).vertices[0]
 
                 # Forward object
@@ -990,11 +1082,15 @@ class ContactOptimizer:
                     loss = loss + cfg.w_obj_pose_reg * l_obj_reg
                     loss_log["oReg"] = l_obj_reg.item()
 
-                # 5. Object temporal smoothness
+                # 5. Object temporal smoothness (translation + rotation)
                 if obj_trans is not None and prev_obj_trans is not None and cfg.w_temporal_obj > 0:
                     l_obj_tmp = (obj_trans - prev_obj_trans).pow(2).sum()
                     loss = loss + cfg.w_temporal_obj * l_obj_tmp
                     loss_log["oTmp"] = l_obj_tmp.item()
+                if obj_aa is not None and prev_obj_aa is not None and cfg.w_temporal_obj_rot > 0:
+                    l_obj_rot_tmp = (obj_aa - prev_obj_aa).pow(2).sum()
+                    loss = loss + cfg.w_temporal_obj_rot * l_obj_rot_tmp
+                    loss_log["oRTmp"] = l_obj_rot_tmp.item()
 
                 # 6. SMPL pose regularization
                 if cfg.w_smpl_pose_reg > 0:
@@ -1006,6 +1102,30 @@ class ContactOptimizer:
                             l_smpl_reg = l_smpl_reg + (smpl_pose - smpl_pose_init).pow(2).sum()
                     loss = loss + cfg.w_smpl_pose_reg * l_smpl_reg
                     loss_log["sR_"] = l_smpl_reg.item()
+
+                # 6b. Hand pose regularization
+                if cfg.w_hand_pose_reg > 0:
+                    l_hand_reg = torch.tensor(0.0, device=cfg.device)
+                    if left_hand_pose is not None and left_hand_init is not None:
+                        l_hand_reg = l_hand_reg + (left_hand_pose - left_hand_init).pow(2).sum()
+                    if right_hand_pose is not None and right_hand_init is not None:
+                        l_hand_reg = l_hand_reg + (right_hand_pose - right_hand_init).pow(2).sum()
+                    loss = loss + cfg.w_hand_pose_reg * l_hand_reg
+                    loss_log["hR_"] = l_hand_reg.item()
+
+                # 6c. Hand PCA prior — penalize deviation from PCA subspace
+                if cfg.w_hand_pca_prior > 0 and self._hand_pca_left is not None:
+                    l_pca = torch.tensor(0.0, device=cfg.device)
+                    if left_hand_pose is not None:
+                        lhp = left_hand_pose.reshape(-1) - self._hand_mean_left
+                        proj_l = lhp @ self._hand_pca_left.T @ self._hand_pca_left
+                        l_pca = l_pca + (lhp - proj_l).pow(2).sum()
+                    if right_hand_pose is not None:
+                        rhp = right_hand_pose.reshape(-1) - self._hand_mean_right
+                        proj_r = rhp @ self._hand_pca_right.T @ self._hand_pca_right
+                        l_pca = l_pca + (rhp - proj_r).pow(2).sum()
+                    loss = loss + cfg.w_hand_pca_prior * l_pca
+                    loss_log["hPCA"] = l_pca.item()
 
                 # 7. SMPL temporal smoothness
                 if prev_smpl_transl is not None and cfg.w_temporal_smpl > 0:
@@ -1036,6 +1156,10 @@ class ContactOptimizer:
             out_params["transl"][seq_i] = smpl_transl.detach().cpu().numpy().squeeze()
             out_params["global_orient"][seq_i] = smpl_orient.detach().cpu().numpy().squeeze()
             out_params["body_pose"][seq_i] = smpl_pose.detach().cpu().numpy().squeeze()
+            if left_hand_pose is not None:
+                out_params["left_hand_pose"][seq_i] = left_hand_pose.detach().cpu().numpy().squeeze()
+            if right_hand_pose is not None:
+                out_params["right_hand_pose"][seq_i] = right_hand_pose.detach().cpu().numpy().squeeze()
 
             if obj_map_idx is not None:
                 R_opt = axis_angle_to_rotmat_torch(obj_aa).detach().cpu().numpy()
@@ -1050,6 +1174,8 @@ class ContactOptimizer:
             prev_smpl_transl = smpl_transl.detach().clone()
             if obj_trans is not None:
                 prev_obj_trans = obj_trans.detach().clone()
+            if obj_aa is not None:
+                prev_obj_aa = obj_aa.detach().clone()
 
             # Preview
             if cfg.render_preview:
