@@ -94,6 +94,36 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--penetration-samples", type=int, default=4000)
     ap.add_argument("--max-depth-points", type=int, default=3000)
 
+    # Hand refinement stage
+    ap.add_argument("--hand-refine-iters", type=int, default=200,
+                    help="Iterations for hand contact refinement stage (0 to disable)")
+    ap.add_argument("--lr-hand-refine", type=float, default=1e-2)
+    ap.add_argument("--lr-wrist-refine", type=float, default=5e-3,
+                    help="Learning rate for wrist joint optimisation in refinement")
+    ap.add_argument("--w-refine-contact", type=float, default=50.0)
+    ap.add_argument("--w-refine-coverage", type=float, default=30.0,
+                    help="Weight for contact coverage maximisation in refinement")
+    ap.add_argument("--w-refine-penetration", type=float, default=10.0,
+                    help="Weight for hand penetration loss in refinement")
+    ap.add_argument("--w-refine-pca", type=float, default=0.5)
+    ap.add_argument("--w-refine-wrist-reg", type=float, default=1.0,
+                    help="Regularization weight for wrist joints in refinement")
+    ap.add_argument("--w-refine-non-contact-repulsion", type=float, default=20.0,
+                    help="Weight for non-contact repulsion loss in refinement")
+    ap.add_argument("--refine-non-contact-threshold", type=float, default=0.02,
+                    help="Distance threshold for non-contact repulsion (metres)")
+    ap.add_argument("--refine-contact-threshold", type=float, default=0.005)
+    ap.add_argument("--refine-pca-comps", type=int, default=45,
+                    help="PCA components for refinement stage (45 = no PCA constraint)")
+
+    # Hand 2D keypoint loss
+    ap.add_argument("--hand-keypoints-file", default="",
+                    help="Path to .npz with MediaPipe hand keypoints (from extract_hand_keypoints.py)")
+    ap.add_argument("--w-hand-keypoints", type=float, default=5.0,
+                    help="Weight for 2D hand keypoint reprojection loss (main stage)")
+    ap.add_argument("--w-refine-hand-keypoints", type=float, default=10.0,
+                    help="Weight for 2D hand keypoint reprojection loss (refinement)")
+
     ap.add_argument("--render-preview", action="store_true", default=True)
     ap.add_argument("--no-render-preview", dest="render_preview", action="store_false")
     ap.add_argument("--preview-fps", type=int, default=30)
@@ -151,6 +181,21 @@ def main() -> None:
         contact_threshold=args.contact_threshold,
         penetration_samples=args.penetration_samples,
         max_depth_points=args.max_depth_points,
+        hand_refine_iters=args.hand_refine_iters,
+        lr_hand_refine=args.lr_hand_refine,
+        lr_wrist_refine=args.lr_wrist_refine,
+        w_refine_contact=args.w_refine_contact,
+        w_refine_coverage=args.w_refine_coverage,
+        w_refine_penetration=args.w_refine_penetration,
+        w_refine_pca=args.w_refine_pca,
+        w_refine_wrist_reg=args.w_refine_wrist_reg,
+        w_refine_non_contact_repulsion=args.w_refine_non_contact_repulsion,
+        refine_non_contact_threshold=args.refine_non_contact_threshold,
+        refine_contact_threshold=args.refine_contact_threshold,
+        refine_pca_comps=args.refine_pca_comps,
+        hand_keypoints_file=os.path.expanduser(args.hand_keypoints_file) if args.hand_keypoints_file else "",
+        w_hand_keypoints=args.w_hand_keypoints,
+        w_refine_hand_keypoints=args.w_refine_hand_keypoints,
         device=args.device,
         render_preview=args.render_preview,
         preview_fps=args.preview_fps,
@@ -174,6 +219,15 @@ def main() -> None:
     print(f"  Hand pose opt: {cfg.optimize_hand_pose}, "
           f"hand_reg={cfg.w_hand_pose_reg}, hand_pca={cfg.w_hand_pca_prior} "
           f"({cfg.hand_pca_comps} comps), contact_thresh={cfg.contact_threshold}")
+    print(f"  Hand refine: {cfg.hand_refine_iters} iters, "
+          f"contact={cfg.w_refine_contact}, coverage={cfg.w_refine_coverage}, "
+          f"pen={cfg.w_refine_penetration}, pca={cfg.w_refine_pca} "
+          f"({cfg.refine_pca_comps} comps), wrist_reg={cfg.w_refine_wrist_reg}, "
+          f"nc_repul={cfg.w_refine_non_contact_repulsion} "
+          f"(thresh={cfg.refine_non_contact_threshold})")
+    if cfg.hand_keypoints_file:
+        print(f"  Hand keypoints: {cfg.hand_keypoints_file}, "
+              f"w_main={cfg.w_hand_keypoints}, w_refine={cfg.w_refine_hand_keypoints}")
     print("=" * 60)
 
     opt = ContactOptimizer(cfg)

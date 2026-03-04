@@ -26,8 +26,11 @@ from tqdm import trange
 
 from .contact_utils import (
     ContactIndices,
+    contact_coverage_loss,
     contact_loss,
     extract_contact_vertex_indices,
+    hand_penetration_loss,
+    non_contact_repulsion_loss,
     penetration_loss,
 )
 
@@ -86,6 +89,25 @@ class ContactOptConfig:
     contact_threshold: float = 0.005
     penetration_samples: int = 4000
     max_depth_points: int = 3000
+
+    # Hand refinement stage
+    hand_refine_iters: int = 200
+    lr_hand_refine: float = 1e-2
+    lr_wrist_refine: float = 5e-3
+    w_refine_contact: float = 50.0
+    w_refine_coverage: float = 30.0
+    w_refine_penetration: float = 10.0
+    w_refine_pca: float = 0.5
+    w_refine_wrist_reg: float = 1.0
+    w_refine_non_contact_repulsion: float = 20.0
+    refine_non_contact_threshold: float = 0.02
+    refine_contact_threshold: float = 0.005
+    refine_pca_comps: int = 45
+
+    # Hand keypoint loss (2D reprojection from MediaPipe)
+    hand_keypoints_file: str = ""
+    w_hand_keypoints: float = 5.0
+    w_refine_hand_keypoints: float = 10.0
 
     device: str = "cuda"
     render_preview: bool = True
@@ -262,6 +284,66 @@ def cam_to_opengl(pts):
     return out
 
 
+def opengl_to_cam(pts):
+    """Convert points from OpenGL convention to camera convention."""
+    out = pts.clone()
+    out[..., 1] *= -1.0
+    out[..., 2] *= -1.0
+    return out
+
+
+def project_joints_to_2d(joints_opengl: torch.Tensor, K: np.ndarray) -> torch.Tensor:
+    """Project 3D joints (in OpenGL convention) to 2D pixel coordinates.
+
+    Args:
+        joints_opengl: (J, 3) joints in OpenGL convention (y-up, z-backward)
+        K: (3, 3) camera intrinsics matrix
+
+    Returns:
+        (J, 2) pixel coordinates (x, y)
+    """
+    # OpenGL -> camera convention (y-down, z-forward)
+    joints_cam = opengl_to_cam(joints_opengl)
+    # Perspective projection: u = fx * X/Z + cx, v = fy * Y/Z + cy
+    fx = K[0, 0]
+    fy = K[1, 1]
+    cx = K[0, 2]
+    cy = K[1, 2]
+    z = joints_cam[:, 2].clamp(min=1e-6)
+    u = fx * joints_cam[:, 0] / z + cx
+    v = fy * joints_cam[:, 1] / z + cy
+    return torch.stack([u, v], dim=-1)
+
+
+def hand_keypoint_loss(
+    smplx_joints: torch.Tensor,
+    K: np.ndarray,
+    kp_2d: torch.Tensor,
+    smplx_joint_indices: np.ndarray,
+) -> torch.Tensor:
+    """Compute 2D reprojection loss between projected SMPL-X joints and
+    detected 2D hand keypoints.
+
+    Args:
+        smplx_joints: (J, 3) all SMPL-X joints in OpenGL convention
+        K: (3, 3) camera intrinsics
+        kp_2d: (21, 2) MediaPipe 2D keypoints (pixel coords)
+        smplx_joint_indices: (21,) mapping from MediaPipe landmark to SMPL-X joint index
+
+    Returns:
+        Scalar loss (mean L2 distance in pixels, normalised by image diagonal)
+    """
+    # Select the SMPL-X joints corresponding to MediaPipe landmarks
+    idx = torch.as_tensor(smplx_joint_indices, device=smplx_joints.device, dtype=torch.long)
+    selected_joints = smplx_joints[idx]  # (21, 3)
+    # Project to 2D
+    proj_2d = project_joints_to_2d(selected_joints, K)  # (21, 2)
+    # Normalise by image size to make loss scale-invariant
+    img_diag = np.sqrt(K[0, 2] ** 2 + K[1, 2] ** 2) * 2.0  # approximate image diagonal
+    diff = (proj_2d - kp_2d) / max(img_diag, 1.0)
+    return diff.pow(2).sum(dim=-1).mean()
+
+
 def transform_object_verts(canonical_verts, pose_4x4, device):
     """Transform canonical object vertices by a 4x4 pose, returning OpenGL coords."""
     R = pose_4x4[:3, :3]
@@ -407,6 +489,100 @@ class ContactOptimizer:
                 print(f"Loaded hand PCA prior: {n} components per hand")
             else:
                 print("WARNING: Could not find SMPLX model npz for hand PCA prior")
+
+        # Load a separate (potentially larger) PCA basis for hand refinement
+        self._refine_pca_left = None
+        self._refine_pca_right = None
+        self._refine_mean_left = None
+        self._refine_mean_right = None
+        if cfg.hand_refine_iters > 0 and cfg.smpl_model_type == "smplx":
+            smpl_npz = self._find_smplx_npz(cfg.smpl_model_path, cfg.gender, cfg.model_ext)
+            if smpl_npz is not None:
+                data = np.load(smpl_npz, allow_pickle=True)
+                rn = cfg.refine_pca_comps
+                self._refine_pca_left = torch.as_tensor(
+                    data["hands_componentsl"][:rn].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                self._refine_pca_right = torch.as_tensor(
+                    data["hands_componentsr"][:rn].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                self._refine_mean_left = torch.as_tensor(
+                    data["hands_meanl"].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                self._refine_mean_right = torch.as_tensor(
+                    data["hands_meanr"].copy(),
+                    device=self.device, dtype=torch.float32,
+                )
+                print(f"Loaded refine PCA prior: {rn} components per hand")
+
+        # Compute hand vertex indices from LBS weights for hand refinement
+        self._left_hand_vert_idx = None
+        self._right_hand_vert_idx = None
+        if cfg.hand_refine_iters > 0 and cfg.smpl_model_type == "smplx":
+            lbs_w = self.smpl_model.lbs_weights  # (V, J)
+            max_joint = lbs_w.argmax(dim=1).cpu().numpy()
+            left_joints = [20] + list(range(25, 40))   # wrist + fingers
+            right_joints = [21] + list(range(40, 55))
+            self._left_hand_vert_idx = torch.as_tensor(
+                np.where(np.isin(max_joint, left_joints))[0],
+                device=self.device, dtype=torch.long,
+            )
+            self._right_hand_vert_idx = torch.as_tensor(
+                np.where(np.isin(max_joint, right_joints))[0],
+                device=self.device, dtype=torch.long,
+            )
+            print(f"Hand vertex indices: left={len(self._left_hand_vert_idx)}, "
+                  f"right={len(self._right_hand_vert_idx)}")
+
+            # Non-contact hand vertex indices = hand verts minus contact verts
+            left_hand_set = set(self._left_hand_vert_idx.cpu().numpy().tolist())
+            left_contact_set = set(self.human_contact_ci.left.tolist())
+            left_nc = sorted(left_hand_set - left_contact_set)
+            self._left_hand_nc_idx = torch.as_tensor(
+                left_nc, device=self.device, dtype=torch.long,
+            )
+
+            right_hand_set = set(self._right_hand_vert_idx.cpu().numpy().tolist())
+            right_contact_set = set(self.human_contact_ci.right.tolist())
+            right_nc = sorted(right_hand_set - right_contact_set)
+            self._right_hand_nc_idx = torch.as_tensor(
+                right_nc, device=self.device, dtype=torch.long,
+            )
+            print(f"Non-contact hand verts: left={len(self._left_hand_nc_idx)}, "
+                  f"right={len(self._right_hand_nc_idx)}")
+
+        # Load hand 2D keypoints (from MediaPipe) for image-based hand pose prior
+        self._hand_kp_left = None   # dict: frame_idx -> (21, 2) pixel coords
+        self._hand_kp_right = None
+        self._mp_to_smplx_left = None   # (21,) SMPL-X joint indices
+        self._mp_to_smplx_right = None
+        if cfg.hand_keypoints_file and Path(cfg.hand_keypoints_file).exists():
+            kp_data = np.load(cfg.hand_keypoints_file)
+            kp_frame_indices = kp_data["frame_indices"]
+            left_kps = kp_data["left_keypoints"]    # (N, 21, 3) - x, y, conf
+            right_kps = kp_data["right_keypoints"]
+            left_det = kp_data["left_detected"]
+            right_det = kp_data["right_detected"]
+            self._mp_to_smplx_left = kp_data["mp_to_smplx_left"]   # (21,)
+            self._mp_to_smplx_right = kp_data["mp_to_smplx_right"]
+
+            self._hand_kp_left = {}
+            self._hand_kp_right = {}
+            for i, fidx in enumerate(kp_frame_indices):
+                fidx = int(fidx)
+                if left_det[i]:
+                    self._hand_kp_left[fidx] = torch.as_tensor(
+                        left_kps[i, :, :2], device=self.device, dtype=torch.float32,
+                    )  # (21, 2)
+                if right_det[i]:
+                    self._hand_kp_right[fidx] = torch.as_tensor(
+                        right_kps[i, :, :2], device=self.device, dtype=torch.float32,
+                    )  # (21, 2)
+            print(f"Loaded hand keypoints: left={len(self._hand_kp_left)} frames, "
+                  f"right={len(self._hand_kp_right)} frames")
 
     @staticmethod
     def _find_smplx_npz(model_path: str, gender: str, ext: str) -> str | None:
@@ -1003,7 +1179,9 @@ class ContactOptimizer:
                     kw["left_hand_pose"] = left_hand_pose
                 if right_hand_pose is not None:
                     kw["right_hand_pose"] = right_hand_pose
-                human_verts = self.smpl_model(**kw).vertices[0]
+                smpl_out = self.smpl_model(**kw)
+                human_verts = smpl_out.vertices[0]
+                human_joints = smpl_out.joints[0]  # (J, 3) in OpenGL convention
 
                 # Forward object
                 obj_verts = None
@@ -1127,6 +1305,25 @@ class ContactOptimizer:
                     loss = loss + cfg.w_hand_pca_prior * l_pca
                     loss_log["hPCA"] = l_pca.item()
 
+                # 6d. Hand 2D keypoint reprojection loss
+                if cfg.w_hand_keypoints > 0 and self._hand_kp_left is not None and K is not None:
+                    l_kp = torch.tensor(0.0, device=cfg.device)
+                    if frame_idx in self._hand_kp_left:
+                        l_kp = l_kp + hand_keypoint_loss(
+                            human_joints, K,
+                            self._hand_kp_left[frame_idx],
+                            self._mp_to_smplx_left,
+                        )
+                    if frame_idx in self._hand_kp_right:
+                        l_kp = l_kp + hand_keypoint_loss(
+                            human_joints, K,
+                            self._hand_kp_right[frame_idx],
+                            self._mp_to_smplx_right,
+                        )
+                    if l_kp.item() > 0:
+                        loss = loss + cfg.w_hand_keypoints * l_kp
+                        loss_log["hKP"] = l_kp.item()
+
                 # 7. SMPL temporal smoothness
                 if prev_smpl_transl is not None and cfg.w_temporal_smpl > 0:
                     l_smpl_tmp = (smpl_transl - prev_smpl_transl).pow(2).sum()
@@ -1151,6 +1348,213 @@ class ContactOptimizer:
                                             dtype=torch.float32) if obj_depth_pts is not None else None,
                             loss_log, it, debug_dir,
                         )
+
+            # ============================================================
+            # Hand refinement stage: maximise contact area, prevent penetration
+            # Optimises hand_pose + wrist joints (body_pose indices 20,21)
+            # with object fixed.
+            # ============================================================
+            if (cfg.hand_refine_iters > 0
+                    and obj_trans is not None
+                    and left_hand_pose is not None
+                    and self._left_hand_vert_idx is not None):
+
+                # Detach everything except hand poses and wrist
+                smpl_transl_fix = smpl_transl.detach()
+                smpl_orient_fix = smpl_orient.detach()
+                obj_trans_fix = obj_trans.detach()
+                obj_aa_fix = obj_aa.detach()
+
+                # Extract wrist joints from body_pose for separate optimization.
+                # SMPL-X body_pose: 21 joints × 3 = 63 dims.
+                # Joint 20 (left wrist) -> indices 60:63 in the 63-dim vector
+                # Joint 21 (right wrist) -> but wait, body_pose only has 21
+                # joints (0-20), so joint indices in body_pose are 0-based:
+                # Actually SMPL-X body_pose has joints 1-21 (pelvis excluded).
+                # Joint 20 = left wrist (index 19 in body_pose, 0-based)
+                # Joint 21 = right wrist (index 20 in body_pose, 0-based)
+                # Each joint has 3 axis-angle values.
+                body_pose_np = smpl_pose.detach().cpu().numpy().reshape(-1)
+                body_dim = body_pose_np.shape[0]  # should be 63
+
+                # Left wrist = joint 20 in SMPL-X = index 19 in body_pose
+                # Right wrist = joint 21 in SMPL-X = index 20 in body_pose
+                left_wrist_start = 19 * 3   # 57
+                right_wrist_start = 20 * 3  # 60
+
+                # Create body_pose with wrist slots zeroed — we'll add them back
+                body_pose_fixed = smpl_pose.detach().clone()
+
+                left_wrist_refine = smpl_pose.detach().clone()[0, left_wrist_start:left_wrist_start+3].clone().requires_grad_(True)
+                right_wrist_refine = smpl_pose.detach().clone()[0, right_wrist_start:right_wrist_start+3].clone().requires_grad_(True)
+
+                # Re-create hand pose tensors with fresh grad
+                left_hand_refine = left_hand_pose.detach().clone().requires_grad_(True)
+                right_hand_refine = right_hand_pose.detach().clone().requires_grad_(True)
+
+                # Store initial wrist for regularization
+                left_wrist_init = left_wrist_refine.detach().clone()
+                right_wrist_init = right_wrist_refine.detach().clone()
+
+                refine_opt = torch.optim.Adam([
+                    {"params": left_hand_refine, "lr": cfg.lr_hand_refine},
+                    {"params": right_hand_refine, "lr": cfg.lr_hand_refine},
+                    {"params": left_wrist_refine, "lr": cfg.lr_wrist_refine},
+                    {"params": right_wrist_refine, "lr": cfg.lr_wrist_refine},
+                ])
+
+                # Precompute fixed object verts
+                with torch.no_grad():
+                    R_obj_fix = axis_angle_to_rotmat_torch(obj_aa_fix)
+                    obj_verts_can = torch.as_tensor(
+                        self.obj_canonical_verts, device=cfg.device,
+                        dtype=torch.float32,
+                    )
+                    obj_verts_fix = cam_to_opengl(obj_verts_can @ R_obj_fix.T + obj_trans_fix)
+
+                for r_it in trange(cfg.hand_refine_iters,
+                                   desc=f"  Refine {seq_i}/{self.num_frames}",
+                                   leave=False):
+                    refine_opt.zero_grad()
+
+                    # Compose body_pose with optimizable wrist joints
+                    body_pose_r = body_pose_fixed.clone()
+                    body_pose_r[0, left_wrist_start:left_wrist_start+3] = left_wrist_refine
+                    body_pose_r[0, right_wrist_start:right_wrist_start+3] = right_wrist_refine
+
+                    # Forward SMPL with fixed body (except wrists), variable hands
+                    kw_r = build_smpl_kwargs(
+                        out_params, seq_i, cfg.smpl_model_type,
+                        self.smpl_model, cfg.device,
+                    )
+                    kw_r["transl"] = smpl_transl_fix
+                    kw_r["global_orient"] = smpl_orient_fix
+                    kw_r["body_pose"] = body_pose_r
+                    kw_r["left_hand_pose"] = left_hand_refine
+                    kw_r["right_hand_pose"] = right_hand_refine
+                    smpl_out_r = self.smpl_model(**kw_r)
+                    human_verts_r = smpl_out_r.vertices[0]
+                    human_joints_r = smpl_out_r.joints[0]
+
+                    r_loss = torch.tensor(0.0, device=cfg.device)
+                    r_log = {}
+
+                    # R1. Contact attraction (same as main stage)
+                    h_right = human_verts_r[self.human_contact_idx_right]
+                    h_left = human_verts_r[self.human_contact_idx_left]
+                    o_right = obj_verts_fix[self.object_contact_idx_right]
+                    o_left = obj_verts_fix[self.object_contact_idx_left]
+
+                    l_con = contact_loss(
+                        human_verts_r[self.human_contact_idx_all],
+                        obj_verts_fix[self.object_contact_idx_all],
+                        threshold=cfg.refine_contact_threshold,
+                        human_right_pts=h_right,
+                        human_left_pts=h_left,
+                        object_right_pts=o_right,
+                        object_left_pts=o_left,
+                    )
+                    r_loss = r_loss + cfg.w_refine_contact * l_con
+                    r_log["rCon"] = l_con.item()
+
+                    # R2. Contact coverage — maximise contact area
+                    l_cov = torch.tensor(0.0, device=cfg.device)
+                    if h_right.shape[0] > 0 and o_right.shape[0] > 0:
+                        l_cov = l_cov + contact_coverage_loss(
+                            h_right, o_right,
+                            threshold=cfg.refine_contact_threshold,
+                        )
+                    if h_left.shape[0] > 0 and o_left.shape[0] > 0:
+                        l_cov = l_cov + contact_coverage_loss(
+                            h_left, o_left,
+                            threshold=cfg.refine_contact_threshold,
+                        )
+                    r_loss = r_loss + cfg.w_refine_coverage * l_cov
+                    r_log["rCov"] = l_cov.item()
+
+                    # R3. Hand penetration loss — prevent hands going inside object
+                    l_hpen = torch.tensor(0.0, device=cfg.device)
+                    left_hand_verts = human_verts_r[self._left_hand_vert_idx]
+                    right_hand_verts = human_verts_r[self._right_hand_vert_idx]
+                    l_hpen = l_hpen + hand_penetration_loss(
+                        left_hand_verts, obj_verts_fix, self.obj_faces,
+                    )
+                    l_hpen = l_hpen + hand_penetration_loss(
+                        right_hand_verts, obj_verts_fix, self.obj_faces,
+                    )
+                    r_loss = r_loss + cfg.w_refine_penetration * l_hpen
+                    r_log["rPen"] = l_hpen.item()
+
+                    # R4. PCA prior (relaxed — using more components)
+                    if cfg.w_refine_pca > 0 and self._refine_pca_left is not None:
+                        l_rpca = torch.tensor(0.0, device=cfg.device)
+                        lhp = left_hand_refine.reshape(-1) - self._refine_mean_left
+                        proj_l = lhp @ self._refine_pca_left.T @ self._refine_pca_left
+                        l_rpca = l_rpca + (lhp - proj_l).pow(2).sum()
+                        rhp = right_hand_refine.reshape(-1) - self._refine_mean_right
+                        proj_r = rhp @ self._refine_pca_right.T @ self._refine_pca_right
+                        l_rpca = l_rpca + (rhp - proj_r).pow(2).sum()
+                        r_loss = r_loss + cfg.w_refine_pca * l_rpca
+                        r_log["rPCA"] = l_rpca.item()
+
+                    # R5. Wrist regularization — don't deviate too far from main stage
+                    if cfg.w_refine_wrist_reg > 0:
+                        l_wrist = (
+                            (left_wrist_refine - left_wrist_init).pow(2).sum()
+                            + (right_wrist_refine - right_wrist_init).pow(2).sum()
+                        )
+                        r_loss = r_loss + cfg.w_refine_wrist_reg * l_wrist
+                        r_log["rWst"] = l_wrist.item()
+
+                    # R6. Non-contact repulsion — push non-contactable hand verts away from object
+                    if cfg.w_refine_non_contact_repulsion > 0:
+                        l_nc = torch.tensor(0.0, device=cfg.device)
+                        if self._left_hand_nc_idx.shape[0] > 0:
+                            l_nc = l_nc + non_contact_repulsion_loss(
+                                human_verts_r[self._left_hand_nc_idx],
+                                obj_verts_fix,
+                                threshold=cfg.refine_non_contact_threshold,
+                            )
+                        if self._right_hand_nc_idx.shape[0] > 0:
+                            l_nc = l_nc + non_contact_repulsion_loss(
+                                human_verts_r[self._right_hand_nc_idx],
+                                obj_verts_fix,
+                                threshold=cfg.refine_non_contact_threshold,
+                            )
+                        r_loss = r_loss + cfg.w_refine_non_contact_repulsion * l_nc
+                        r_log["rNC"] = l_nc.item()
+
+                    # R7. Hand 2D keypoint reprojection loss
+                    if cfg.w_refine_hand_keypoints > 0 and self._hand_kp_left is not None and K is not None:
+                        l_rkp = torch.tensor(0.0, device=cfg.device)
+                        if frame_idx in self._hand_kp_left:
+                            l_rkp = l_rkp + hand_keypoint_loss(
+                                human_joints_r, K,
+                                self._hand_kp_left[frame_idx],
+                                self._mp_to_smplx_left,
+                            )
+                        if frame_idx in self._hand_kp_right:
+                            l_rkp = l_rkp + hand_keypoint_loss(
+                                human_joints_r, K,
+                                self._hand_kp_right[frame_idx],
+                                self._mp_to_smplx_right,
+                            )
+                        if l_rkp.item() > 0:
+                            r_loss = r_loss + cfg.w_refine_hand_keypoints * l_rkp
+                            r_log["rKP"] = l_rkp.item()
+
+                    r_loss.backward()
+                    refine_opt.step()
+
+                # Copy refined hand poses back
+                left_hand_pose = left_hand_refine
+                right_hand_pose = right_hand_refine
+
+                # Copy refined wrist joints back into body_pose
+                with torch.no_grad():
+                    smpl_pose = body_pose_fixed.clone()
+                    smpl_pose[0, left_wrist_start:left_wrist_start+3] = left_wrist_refine
+                    smpl_pose[0, right_wrist_start:right_wrist_start+3] = right_wrist_refine
 
             # Store optimised values back
             out_params["transl"][seq_i] = smpl_transl.detach().cpu().numpy().squeeze()

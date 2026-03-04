@@ -243,6 +243,99 @@ def _one_way_penetration(
     return penetration_depths.mean()
 
 
+def contact_coverage_loss(
+    human_contact_pts: torch.Tensor,
+    object_contact_pts: torch.Tensor,
+    threshold: float = 0.01,
+) -> torch.Tensor:
+    """Encourage more contact vertices to be within *threshold* of the other mesh.
+
+    For each human contact vertex, compute its distance to the nearest object
+    contact vertex.  Vertices already within *threshold* are "in contact" and
+    contribute zero loss.  Vertices beyond *threshold* are penalised with a
+    smooth loss that pulls them closer, effectively maximising the contact area.
+
+    The loss is the mean distance of *all* human contact vertices to the object
+    surface, using a soft-clamp so that already-contacted vertices still
+    produce a small attractive gradient without blowing up.
+
+    Returns:
+        Scalar loss (lower = more contact area).
+    """
+    if human_contact_pts.shape[0] == 0 or object_contact_pts.shape[0] == 0:
+        return torch.tensor(0.0, device=human_contact_pts.device,
+                            dtype=human_contact_pts.dtype)
+
+    dists = torch.cdist(
+        human_contact_pts.unsqueeze(0), object_contact_pts.unsqueeze(0),
+    ).squeeze(0)
+    min_dists = dists.min(dim=1).values  # (Nh,)
+
+    # Soft attraction: all vertices pulled toward threshold, but those already
+    # close enough contribute very little.
+    loss = torch.clamp(min_dists - threshold, min=0.0).mean()
+    return loss
+
+
+def hand_penetration_loss(
+    hand_verts: torch.Tensor,
+    object_verts: torch.Tensor,
+    object_faces: torch.Tensor,
+) -> torch.Tensor:
+    """Penalise hand vertices that penetrate inside the object mesh.
+
+    Unlike the global penetration loss, this operates only on the hand vertices
+    so the gradient goes directly to hand_pose parameters.  No subsampling is
+    done since the hand vertex count (~780) is already small.
+
+    Returns:
+        Scalar loss.
+    """
+    if hand_verts.shape[0] == 0 or object_verts.shape[0] == 0:
+        return torch.tensor(0.0, device=hand_verts.device, dtype=hand_verts.dtype)
+
+    return _one_way_penetration(
+        query_pts=hand_verts,
+        surface_verts=object_verts,
+        surface_faces=object_faces,
+        sample_count=hand_verts.shape[0],  # no subsampling
+    )
+
+
+def non_contact_repulsion_loss(
+    non_contact_hand_verts: torch.Tensor,
+    object_verts: torch.Tensor,
+    threshold: float = 0.02,
+) -> torch.Tensor:
+    """Push non-contactable hand vertices away from the object surface.
+
+    For each non-contact hand vertex, compute distance to the nearest object
+    vertex.  If that distance is *below* *threshold*, apply a penalty that
+    pushes it outward.  Vertices already farther than *threshold* contribute
+    zero loss.
+
+    Args:
+        non_contact_hand_verts: (N, 3) hand vertices NOT in the contact region.
+        object_verts: (M, 3) all object vertices.
+        threshold: Distance below which repulsion kicks in (metres).
+
+    Returns:
+        Scalar loss (lower = less unwanted proximity).
+    """
+    if non_contact_hand_verts.shape[0] == 0 or object_verts.shape[0] == 0:
+        return torch.tensor(0.0, device=non_contact_hand_verts.device,
+                            dtype=non_contact_hand_verts.dtype)
+
+    dists = torch.cdist(
+        non_contact_hand_verts.unsqueeze(0), object_verts.unsqueeze(0),
+    ).squeeze(0)
+    min_dists = dists.min(dim=1).values  # (N,)
+
+    # Penalise vertices closer than threshold — inverted soft clamp
+    loss = torch.clamp(threshold - min_dists, min=0.0).mean()
+    return loss
+
+
 def _compute_vertex_normals(
     verts: torch.Tensor,
     faces: torch.Tensor,
