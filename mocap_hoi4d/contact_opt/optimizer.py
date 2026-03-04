@@ -470,11 +470,15 @@ class ContactOptimizer:
                 obj_poses[obj_map_idx], fmt="%.10f",
             )
 
-            # --- Posed object mesh ---
+            # --- Posed object mesh (OpenCV → OpenGL: rotate 180° around X) ---
             obj_mesh_dir = output_dir / "posed_object_meshes"
             obj_mesh_dir.mkdir(parents=True, exist_ok=True)
+            rot180 = _trimesh.transformations.rotation_matrix(
+                np.radians(180), [1, 0, 0],
+            )
             mesh_copy = self.obj_canonical_mesh.copy()
             mesh_copy.apply_transform(obj_poses[obj_map_idx])
+            mesh_copy.apply_transform(rot180)
             mesh_copy.export(
                 str(obj_mesh_dir / f"{frame_idx:06d}.ply"), file_type="ply",
             )
@@ -1087,12 +1091,17 @@ class ContactOptimizer:
             np.savetxt(str(pose_out_dir / f"{fid:06d}.txt"), pose, fmt="%.10f")
         print(f"Saved {len(obj_poses)} object poses to {pose_out_dir}")
 
-        # Export posed meshes
+        # Export posed meshes (OpenCV → OpenGL: rotate 180° around X)
+        import trimesh
         mesh_out_dir = output_dir / "posed_object_meshes"
         mesh_out_dir.mkdir(parents=True, exist_ok=True)
+        rot180 = trimesh.transformations.rotation_matrix(
+            np.radians(180), [1, 0, 0],
+        )
         for i, (pose, fid) in enumerate(zip(obj_poses, self.obj_frame_ids)):
             mesh_copy = self.obj_canonical_mesh.copy()
             mesh_copy.apply_transform(pose)
+            mesh_copy.apply_transform(rot180)
             mesh_copy.export(str(mesh_out_dir / f"{fid:06d}.ply"), file_type="ply")
         print(f"Exported posed meshes to {mesh_out_dir}")
 
