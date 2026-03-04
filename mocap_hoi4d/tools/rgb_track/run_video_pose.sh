@@ -248,6 +248,8 @@ python '$RGBTRACK_SCRIPT' \
   --debug '$DEBUG_LEVEL' \
   --debug_dir '$OUTPUT_DIR/debug'
 
+exit;
+
 POSE_DIR='$OUTPUT_DIR/debug/ob_in_cam'
 if [[ ! -d "\$POSE_DIR" ]]; then
   echo 'RGBTrack pose directory not found: '\$POSE_DIR >&2

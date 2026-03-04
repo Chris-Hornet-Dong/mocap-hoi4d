@@ -48,6 +48,7 @@ class AlignObjectConfig:
     stage3_lr: float = 7e-3
 
     stage1_frame_index: int = -1
+    initial_translation_offset_obj: np.ndarray | None = None
     run_stages: tuple[str, ...] = field(default_factory=lambda: ("1", "2", "3", "4"))
     debug: bool = False
     overwrite: bool = False
@@ -63,6 +64,13 @@ class AlignObjectOptimizer:
         self.cfg = cfg
         self.mesh = mesh
         self.frames = frames
+
+        self.initial_translation_offset_obj: np.ndarray | None = None
+        if cfg.initial_translation_offset_obj is not None:
+            off = np.asarray(cfg.initial_translation_offset_obj, dtype=np.float32).reshape(-1)
+            if off.shape[0] != 3:
+                raise ValueError(f"initial_translation_offset_obj 形状非法: {off.shape}")
+            self.initial_translation_offset_obj = off
 
         random.seed(cfg.seed)
         np.random.seed(cfg.seed)
@@ -122,23 +130,19 @@ class AlignObjectOptimizer:
             K = torch.as_tensor(frame.K.astype(np.float32), dtype=torch.float32, device=self.device)
             self._frame_tensor_cache.append((rgb, mask, pts, K))
 
-    def _init_translation_from_points(self, points_cam: np.ndarray) -> np.ndarray:
+    def _init_translation_from_points(self, points_cam: np.ndarray, scale: float = 1.0) -> np.ndarray:
+        if self.initial_translation_offset_obj is not None:
+            return self.initial_translation_offset_obj
+
         if points_cam.shape[0] == 0:
-            return np.array([0.0, 0.0, 0.8], dtype=np.float32)
-        return np.median(points_cam, axis=0).astype(np.float32)
+            base = np.array([0.0, 0.0, 0.8], dtype=np.float32)
+        else:
+            base = np.median(points_cam, axis=0).astype(np.float32)
+
+        return (base).astype(np.float32)
 
     def _guess_initial_scale(self) -> float:
-        all_obs = np.concatenate([f.points_cam for f in self.frames if f.points_cam.shape[0] > 0], axis=0)
-        if all_obs.shape[0] < 16:
-            return 1.0
-        obs_center = np.median(all_obs, axis=0)
-        obs_radius = np.median(np.linalg.norm(all_obs - obs_center[None, :], axis=1))
-        ms = self.mesh_samples_obj.detach().cpu().numpy()
-        mesh_center = np.median(ms, axis=0)
-        mesh_radius = np.median(np.linalg.norm(ms - mesh_center[None, :], axis=1))
-        if mesh_radius < 1e-8:
-            return 1.0
-        return float(np.clip(obs_radius / mesh_radius, 0.02, 50.0))
+        return 1.0
 
     def _frame_tensors(self, frame: FrameData) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         idx = self._frame_id_to_index.get(str(frame.frame_id), None)
@@ -404,7 +408,7 @@ class AlignObjectOptimizer:
 
         pivot_q = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device)
         pivot_t = torch.as_tensor(
-            self._init_translation_from_points(self.frames[pivot_idx].points_cam),
+            self._init_translation_from_points(self.frames[pivot_idx].points_cam, scale=current_scale),
             dtype=torch.float32,
             device=self.device,
         )
@@ -487,7 +491,7 @@ class AlignObjectOptimizer:
 
         log_scale = torch.nn.Parameter(torch.tensor(np.log(init_scale), dtype=torch.float32, device=self.device))
         q = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=self.device))
-        t_init = self._init_translation_from_points(frame.points_cam)
+        t_init = self._init_translation_from_points(frame.points_cam, scale=init_scale)
         t = torch.nn.Parameter(torch.as_tensor(t_init, dtype=torch.float32, device=self.device))
 
         optim = torch.optim.Adam([log_scale, q, t], lr=float(self.cfg.stage1_lr))
@@ -706,6 +710,30 @@ class AlignObjectOptimizer:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(out_path), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR))
 
+    def _export_debug_stage_mesh(
+        self,
+        frame_id: str,
+        stage_tag: str,
+        scale: float,
+        quat_wxyz: torch.Tensor,
+        trans: torch.Tensor,
+    ) -> None:
+        qn = normalize_quaternion_wxyz(quat_wxyz.detach())
+        R = quat_wxyz_to_rotmat_torch(qn[None, :])[0].detach().cpu().numpy()
+        t = trans.detach().cpu().numpy()
+
+        pose = np.eye(4, dtype=np.float64)
+        pose[:3, :3] = R
+        pose[:3, 3] = t
+
+        mesh_out = self.mesh.copy()
+        mesh_out.vertices = (np.asarray(mesh_out.vertices, dtype=np.float64) * float(scale)).astype(np.float64)
+        mesh_out.apply_transform(pose)
+
+        out_path = self.out_debug_dir / stage_tag / "posed_mesh" / f"{frame_id}.ply"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        mesh_out.export(str(out_path), file_type="ply")
+
     def _build_bidirectional_waves(self, n: int, pivot_idx: int) -> list[int]:
         order: list[int] = []
         if 0 <= pivot_idx < n:
@@ -746,7 +774,7 @@ class AlignObjectOptimizer:
 
         if init_trans is None or len(init_trans) != n:
             trans_state = [
-                torch.as_tensor(self._init_translation_from_points(frame.points_cam), dtype=torch.float32, device=self.device)
+                torch.as_tensor(self._init_translation_from_points(frame.points_cam, scale=scale_f), dtype=torch.float32, device=self.device)
                 for frame in self.frames
             ]
         else:
@@ -784,6 +812,14 @@ class AlignObjectOptimizer:
                     loaded_from_cache = True
 
             if loaded_from_cache:
+                if self.cfg.debug:
+                    self._export_debug_stage_mesh(
+                        frame_id=str(frame.frame_id),
+                        stage_tag=stage_tag,
+                        scale=scale_f,
+                        quat_wxyz=quats_state[frame_idx],
+                        trans=trans_state[frame_idx],
+                    )
                 continue
 
             q_param = torch.nn.Parameter(quats_state[frame_idx].detach().clone())
@@ -839,6 +875,13 @@ class AlignObjectOptimizer:
             trans_state[frame_idx] = best_t
 
             if self.cfg.debug:
+                self._export_debug_stage_mesh(
+                    frame_id=str(frame.frame_id),
+                    stage_tag=stage_tag,
+                    scale=scale_f,
+                    quat_wxyz=best_qn,
+                    trans=best_t,
+                )
                 _, best_dbg_info = self._single_frame_loss(
                     frame=frame,
                     scale=scale_t,
@@ -879,7 +922,7 @@ class AlignObjectOptimizer:
             if trans_state is not None and len(trans_state) == n:
                 t_init = trans_state[idx].detach().clone()
             else:
-                t_init = torch.as_tensor(self._init_translation_from_points(self.frames[idx].points_cam), dtype=torch.float32, device=self.device)
+                t_init = torch.as_tensor(self._init_translation_from_points(self.frames[idx].points_cam, scale=float(init_scale)), dtype=torch.float32, device=self.device)
 
             quats.append(torch.nn.Parameter(q_init.clone()))
             trans.append(torch.nn.Parameter(t_init.clone()))

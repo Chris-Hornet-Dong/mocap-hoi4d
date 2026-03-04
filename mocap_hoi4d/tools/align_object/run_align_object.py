@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import numpy as np
 from pathlib import Path
 
 try:
@@ -40,6 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mask-dir", required=True, type=str, help="object mask目录")
     parser.add_argument("--depth-dir", required=True, type=str, help="深度图目录（支持 get_video_depths 导出的 .npz）")
     parser.add_argument("--mesh", required=False, type=str, default=None, help="object mesh路径（debug-points 时可不传）")
+    parser.add_argument("--center-offset-npy", type=str, default=None, help="可选：center_sam3d_ply.py 导出的中心位移npy，用于stage1平移初始化")
     parser.add_argument("--output-dir", required=True, type=str, help="输出目录")
 
     parser.add_argument("--intrinsics-json", type=str, default=None, help="可选：相机内参json (K或fx/fy/cx/cy)")
@@ -126,6 +128,17 @@ def main() -> None:
     mesh = load_mesh(mesh_path)
     run_stages = _parse_run_stages(args.run_stages)
 
+    initial_translation_offset_obj = None
+    if args.center_offset_npy:
+        center_offset_path = Path(args.center_offset_npy).expanduser().resolve()
+        if not center_offset_path.exists():
+            raise FileNotFoundError(f"center offset npy 不存在: {center_offset_path}")
+        offset = np.load(str(center_offset_path), allow_pickle=False)
+        offset = np.asarray(offset, dtype=np.float32).reshape(-1)
+        if offset.shape[0] != 3:
+            raise ValueError(f"center offset npy 形状非法，期望3个值，实际: {offset.shape}")
+        initial_translation_offset_obj = offset
+
     cfg = AlignObjectConfig(
         output_dir=output_dir,
         device=args.device,
@@ -141,6 +154,7 @@ def main() -> None:
         stage3_iters=int(args.stage3_iters),
         stage3_lr=float(args.stage3_lr),
         stage1_frame_index=int(args.stage1_frame_index),
+        initial_translation_offset_obj=initial_translation_offset_obj,
         run_stages=run_stages,
         mesh_surface_samples=int(args.mesh_surface_samples),
         icp_max_obs_points=int(args.icp_max_obs_points),

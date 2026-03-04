@@ -291,7 +291,7 @@ python '$MOCAP_HOI4D_DIR/tools/foundationpose/render_pose_track_vis.py' \
   --mesh-file "\$MESH_FILE_FOR_FP" \
   --scene-dir '$OUTPUT_DIR/$SCENE_NAME' \
   --pose-dir "\$POSE_DIR_FOR_VIS" \
-  --output-dir '$OUTPUT_DIR/debug/track_vis' \
+  --output-dir '$OUTPUT_DIR/posed_meshes_flipped_vis' \
   --vis-mode '$VIS_MODE' \
   --fps '$VIS_FPS'
 echo '[run_video_pose] Done. Poses are in: $OUTPUT_DIR/debug/ob_in_cam'
