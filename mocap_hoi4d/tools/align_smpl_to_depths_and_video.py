@@ -71,6 +71,9 @@ def parse_args() -> argparse.Namespace:
                     help="Weight for 2D reprojection silhouette loss (>0 enables)")
     ap.add_argument("--reproj-sigma", type=float, default=3.0,
                     help="Gaussian splat radius (in pixels) for differentiable 2D projection")
+    ap.add_argument("--joint2d-weight", type=float, default=0.0,
+                    help="Weight for 2D joint position loss (>0 enables). "
+                         "GT is the 2D projection of initial SMPL joints.")
 
     # -- Temporal smoothing --
     ap.add_argument("--temporal-smooth-weight", type=float, default=0.0,
@@ -500,6 +503,47 @@ def _reprojection_silhouette_loss(
 
 
 # ---------------------------------------------------------------------------
+# 2D joint position loss
+# ---------------------------------------------------------------------------
+
+def _joint2d_projection_loss(
+    joints: torch.Tensor,
+    gt_uv: torch.Tensor,
+    K_t: torch.Tensor,
+) -> torch.Tensor:
+    """L2 loss between projected current joints and GT 2D joint positions.
+
+    Args:
+        joints: (J, 3) current joints in model coords (y-up, z-backward).
+        gt_uv: (J, 2) ground-truth 2D pixel positions.
+        K_t: (3, 3) intrinsics tensor.
+
+    Returns:
+        Scalar mean L2 loss in pixel space.
+    """
+    # Convert from model coords to camera coords (y-down, z-forward).
+    joints_cam = joints.clone()
+    joints_cam[:, 1] = -joints_cam[:, 1]
+    joints_cam[:, 2] = -joints_cam[:, 2]
+
+    uv, valid = _project_verts_torch(joints_cam, K_t)
+    # Only supervise joints that project in front of the camera.
+    if valid.sum() == 0:
+        return torch.tensor(0.0, device=joints.device, dtype=joints.dtype)
+    diff = uv[valid] - gt_uv[valid]
+    return (diff ** 2).sum(dim=-1).mean()
+
+
+def _save_obj(path: Path, verts: np.ndarray, faces: np.ndarray) -> None:
+    """Write a simple OBJ file (vertices + triangular faces)."""
+    with open(path, "w") as f:
+        for v in verts:
+            f.write(f"v {v[0]:.6f} {v[1]:.6f} {v[2]:.6f}\n")
+        for face in faces:
+            f.write(f"f {face[0]+1} {face[1]+1} {face[2]+1}\n")
+
+
+# ---------------------------------------------------------------------------
 # Stage 1 alignment via depth point cloud
 # ---------------------------------------------------------------------------
 
@@ -520,7 +564,9 @@ def _align_to_depth(
     optimize_all_params: bool = False,
     pose_lr_factor: float = 0.1,
     pose_reg_weight: float = 0.01,
+    joint2d_weight: float = 0.0,
     preview_callback: "None | _PreviewCallback" = None,
+    mesh_output_dir: "Path | None" = None,
 ) -> dict[str, np.ndarray]:
     """Optimise per-frame SMPL params to align with masked depth point cloud.
 
@@ -540,6 +586,12 @@ def _align_to_depth(
 
     # Keys whose values are optimised when optimize_all_params is True.
     _POSE_KEYS = ["global_orient", "body_pose"]
+
+    # Prepare mesh export directory.
+    smpl_faces: np.ndarray | None = None
+    if mesh_output_dir is not None:
+        mesh_output_dir.mkdir(parents=True, exist_ok=True)
+        smpl_faces = np.asarray(smpl_model.faces, dtype=np.int32)
 
     for seq_i in tqdm(range(num_frames), desc="align to depth"):
         frame_idx = int(frame_indices[seq_i])
@@ -567,6 +619,19 @@ def _align_to_depth(
             continue
 
         target_pts_t = torch.from_numpy(target_pts).to(device)
+
+        # Compute GT 2D joint positions from initial SMPL params.
+        gt_joints_uv: torch.Tensor | None = None
+        if joint2d_weight > 0:
+            K_t = torch.as_tensor(K, device=device, dtype=torch.float32)
+            with torch.no_grad():
+                kw_init = _build_smpl_kwargs(params, seq_i, model_type, smpl_model, device)
+                init_joints = smpl_model(**kw_init).joints[0]  # (J, 3)
+                # Model coords -> camera coords.
+                init_joints_cam = init_joints.clone()
+                init_joints_cam[:, 1] = -init_joints_cam[:, 1]
+                init_joints_cam[:, 2] = -init_joints_cam[:, 2]
+                gt_joints_uv, _ = _project_verts_torch(init_joints_cam, K_t)  # (J, 2)
 
         if optimize_all_params:
             # ----- Full-param optimisation path -----
@@ -611,7 +676,8 @@ def _align_to_depth(
             for _ in iter_pbar:
                 kw = dict(kw_frozen)
                 kw.update(opt_vars)
-                verts = smpl_model(**kw).vertices[0]  # (V, 3)
+                smpl_out = smpl_model(**kw)
+                verts = smpl_out.vertices[0]  # (V, 3)
 
                 # Chamfer loss.
                 dists_s2d = torch.cdist(verts.unsqueeze(0), target_pts_t.unsqueeze(0)).squeeze(0)
@@ -619,6 +685,13 @@ def _align_to_depth(
                 loss_d2s = dists_s2d.min(dim=0).values.mean()
                 loss = loss_s2d + loss_d2s
                 loss_logs = {"s2d": loss_s2d.item(), "d2s": loss_d2s.item()}
+
+                # 2D joint position loss.
+                if joint2d_weight > 0 and gt_joints_uv is not None:
+                    curr_joints = smpl_out.joints[0]  # (J, 3)
+                    loss_j2d = _joint2d_projection_loss(curr_joints, gt_joints_uv, K_t)
+                    loss = loss + joint2d_weight * loss_j2d
+                    loss_logs.update({"j2d": loss_j2d.item()})
 
                 # 2D reprojection silhouette loss.
                 if reproj_weight > 0:
@@ -667,12 +740,18 @@ def _align_to_depth(
                     for fi in range(out_params["betas"].shape[0]):
                         out_params["betas"][fi] = opt_betas
 
-                # Compute final verts for preview.
-                if preview_callback is not None:
+                # Compute final verts for preview / mesh export.
+                if preview_callback is not None or mesh_output_dir is not None:
                     kw = dict(kw_frozen)
                     kw.update({k: v.detach() for k, v in opt_vars.items()})
                     final_verts = smpl_model(**kw).vertices[0]
-                    preview_callback(seq_i, frame_idx, final_verts, target_pts)
+                    if preview_callback is not None:
+                        preview_callback(seq_i, frame_idx, final_verts, target_pts)
+                    if mesh_output_dir is not None and smpl_faces is not None:
+                        _save_obj(
+                            mesh_output_dir / f"frame_{seq_i:06d}.obj",
+                            final_verts.cpu().numpy(), smpl_faces,
+                        )
 
         else:
             # ----- Translation-only optimisation path (original) -----
@@ -686,7 +765,10 @@ def _align_to_depth(
             with torch.no_grad():
                 kw = _build_smpl_kwargs(out_params, seq_i, model_type, smpl_model, device)
                 kw["transl"] = torch.zeros_like(kw["transl"])
-                body_verts_no_transl = smpl_model(**kw).vertices[0]  # (V, 3)
+                smpl_out_notransl = smpl_model(**kw)
+                body_verts_no_transl = smpl_out_notransl.vertices[0]  # (V, 3)
+                if joint2d_weight > 0:
+                    body_joints_no_transl = smpl_out_notransl.joints[0]  # (J, 3)
 
             optimizer = torch.optim.Adam([delta], lr=lr)
 
@@ -697,6 +779,12 @@ def _align_to_depth(
                 loss_s2d = dists_s2d.min(dim=1).values.mean()
                 loss_d2s = dists_s2d.min(dim=0).values.mean()
                 loss = loss_s2d + loss_d2s
+
+                # 2D joint position loss.
+                if joint2d_weight > 0 and gt_joints_uv is not None:
+                    curr_joints = body_joints_no_transl + base_transl + delta
+                    loss_j2d = _joint2d_projection_loss(curr_joints, gt_joints_uv, K_t)
+                    loss = loss + joint2d_weight * loss_j2d
 
                 if reproj_weight > 0:
                     loss_reproj = _reprojection_silhouette_loss(
@@ -716,10 +804,16 @@ def _align_to_depth(
             out_params["transl"][seq_i] = optimised_transl.cpu().numpy()
             prev_transl = optimised_transl.clone()
 
-            if preview_callback is not None:
+            if preview_callback is not None or mesh_output_dir is not None:
                 with torch.no_grad():
                     final_verts = body_verts_no_transl + optimised_transl
-                preview_callback(seq_i, frame_idx, final_verts, target_pts)
+                if preview_callback is not None:
+                    preview_callback(seq_i, frame_idx, final_verts, target_pts)
+                if mesh_output_dir is not None and smpl_faces is not None:
+                    _save_obj(
+                        mesh_output_dir / f"frame_{seq_i:06d}.obj",
+                        final_verts.detach().cpu().numpy(), smpl_faces,
+                    )
 
     return out_params
 
@@ -1020,7 +1114,9 @@ def main() -> None:
         optimize_all_params=args.optimize_all_params,
         pose_lr_factor=args.pose_lr_factor,
         pose_reg_weight=args.pose_reg_weight,
+        joint2d_weight=args.joint2d_weight,
         preview_callback=step1_callback,
+        mesh_output_dir=output_dir / "step1_meshes",
     )
 
     # Stitch Step 1 preview into a video.
