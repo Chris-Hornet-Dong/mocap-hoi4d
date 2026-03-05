@@ -80,6 +80,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--w-hand-penetration", type=float, default=20.0,
                     help="Weight for hand-specific penetration loss in main stage")
     ap.add_argument("--w-smpl-pose-reg", type=float, default=0.01)
+    ap.add_argument("--w-smpl-global-reg", type=float, default=1.0,
+                    help="Regularization weight for global orientation toward init")
+    ap.add_argument("--w-smpl-transl-reg", type=float, default=1.0,
+                    help="Regularization weight for translation toward init")
     ap.add_argument("--w-hand-pose-reg", type=float, default=0.001,
                     help="Regularization weight for hand pose parameters")
     ap.add_argument("--w-hand-pca-prior", type=float, default=5.0,
@@ -199,6 +203,8 @@ def main() -> None:
         w_penetration=args.w_penetration,
         w_hand_penetration=args.w_hand_penetration,
         w_smpl_pose_reg=args.w_smpl_pose_reg,
+        w_smpl_global_reg=args.w_smpl_global_reg,
+        w_smpl_transl_reg=args.w_smpl_transl_reg,
         w_hand_pose_reg=args.w_hand_pose_reg,
         w_hand_pca_prior=args.w_hand_pca_prior,
         hand_pca_comps=args.hand_pca_comps,

@@ -86,6 +86,8 @@ class ContactOptConfig:
     w_penetration: float = 10.0
     w_hand_penetration: float = 20.0
     w_smpl_pose_reg: float = 0.01
+    w_smpl_global_reg: float = 1.0      # regularize global_orient toward init
+    w_smpl_transl_reg: float = 1.0      # regularize transl toward init
     w_hand_pose_reg: float = 0.001
     w_hand_pca_prior: float = 5.0
     hand_pca_comps: int = 12
@@ -2068,6 +2070,7 @@ class ContactOptimizer:
             # Initial SMPL pose for regularization
             smpl_orient_init = smpl_orient.detach().clone()
             smpl_pose_init = smpl_pose.detach().clone()
+            smpl_transl_init = smpl_transl.detach().clone()
             left_hand_init = left_hand_pose.detach().clone() if left_hand_pose is not None else None
             right_hand_init = right_hand_pose.detach().clone() if right_hand_pose is not None else None
 
@@ -2113,15 +2116,20 @@ class ContactOptimizer:
                 loss = torch.tensor(0.0, device=cfg.device)
                 loss_log = {}
 
-                # 1. Depth losses
+                # 1. Depth losses (bidirectional Chamfer for better silhouette alignment)
                 if human_depth_pts is not None and cfg.w_depth_human > 0:
                     hpts = torch.as_tensor(
                         human_depth_pts, device=cfg.device, dtype=torch.float32,
                     )
                     hpts = self._subsample_points(hpts, cfg.max_depth_points)
-                    d_human = torch.cdist(
+                    dist_mat_h = torch.cdist(
                         human_verts.unsqueeze(0), hpts.unsqueeze(0),
-                    ).squeeze(0).min(dim=1).values.mean()
+                    ).squeeze(0)
+                    # mesh → cloud (each mesh vert finds nearest depth pt)
+                    d_h_m2c = dist_mat_h.min(dim=1).values.mean()
+                    # cloud → mesh (each depth pt finds nearest mesh vert)
+                    d_h_c2m = dist_mat_h.min(dim=0).values.mean()
+                    d_human = d_h_m2c + d_h_c2m
                     loss = loss + cfg.w_depth_human * d_human
                     loss_log["dH"] = d_human.item()
 
@@ -2130,9 +2138,12 @@ class ContactOptimizer:
                         obj_depth_pts, device=cfg.device, dtype=torch.float32,
                     )
                     opts = self._subsample_points(opts, cfg.max_depth_points)
-                    d_obj = torch.cdist(
+                    dist_mat_o = torch.cdist(
                         obj_verts.unsqueeze(0), opts.unsqueeze(0),
-                    ).squeeze(0).min(dim=1).values.mean()
+                    ).squeeze(0)
+                    d_o_m2c = dist_mat_o.min(dim=1).values.mean()
+                    d_o_c2m = dist_mat_o.min(dim=0).values.mean()
+                    d_obj = d_o_m2c + d_o_c2m
                     loss = loss + cfg.w_depth_object * d_obj
                     loss_log["dO"] = d_obj.item()
 
@@ -2202,16 +2213,23 @@ class ContactOptimizer:
                     loss = loss + cfg.w_temporal_obj_rot * l_obj_rot_tmp
                     loss_log["oRTmp"] = l_obj_rot_tmp.item()
 
-                # 6. SMPL pose regularization
+                # 6. SMPL body pose regularization (body_pose only, excludes global_orient)
                 if cfg.w_smpl_pose_reg > 0:
-                    l_smpl_reg = torch.tensor(0.0, device=cfg.device)
-                    for pk in ("global_orient", "body_pose"):
-                        if pk == "global_orient":
-                            l_smpl_reg = l_smpl_reg + (smpl_orient - smpl_orient_init).pow(2).sum()
-                        else:
-                            l_smpl_reg = l_smpl_reg + (smpl_pose - smpl_pose_init).pow(2).sum()
+                    l_smpl_reg = (smpl_pose - smpl_pose_init).pow(2).sum()
                     loss = loss + cfg.w_smpl_pose_reg * l_smpl_reg
                     loss_log["sR_"] = l_smpl_reg.item()
+
+                # 6a. Global orient regularization — keep global orientation close to init
+                if cfg.w_smpl_global_reg > 0:
+                    l_go_reg = (smpl_orient - smpl_orient_init).pow(2).sum()
+                    loss = loss + cfg.w_smpl_global_reg * l_go_reg
+                    loss_log["goR"] = l_go_reg.item()
+
+                # 6a2. Translation regularization — keep translation close to init
+                if cfg.w_smpl_transl_reg > 0:
+                    l_tr_reg = (smpl_transl - smpl_transl_init).pow(2).sum()
+                    loss = loss + cfg.w_smpl_transl_reg * l_tr_reg
+                    loss_log["trR"] = l_tr_reg.item()
 
                 # 6b. Hand pose regularization
                 if cfg.w_hand_pose_reg > 0:
