@@ -60,7 +60,7 @@ class ContactOptConfig:
     model_ext: str = "npz"
     num_betas: int = 10
     use_pca: bool = False
-    flat_hand_mean: bool = False
+    flat_hand_mean: bool = True
 
     num_iters: int = 300
 
@@ -108,6 +108,14 @@ class ContactOptConfig:
     hand_keypoints_file: str = ""
     w_hand_keypoints: float = 5.0
     w_refine_hand_keypoints: float = 10.0
+
+    # MANO hand pose prior from HaMeR (3D pose regularization)
+    w_mano_hand_prior: float = 2.0
+    w_refine_mano_hand_prior: float = 5.0
+    mano_init_hand_pose: bool = True
+    # MANO wrist orientation prior from HaMeR (global_orient regularization)
+    w_mano_wrist_prior: float = 1.0
+    w_refine_mano_wrist_prior: float = 3.0
 
     device: str = "cuda"
     render_preview: bool = True
@@ -276,12 +284,91 @@ def axis_angle_to_rotmat_torch(aa):
     return R
 
 
+def compute_wrist_global_rotation(
+    global_orient: torch.Tensor,
+    body_pose: torch.Tensor,
+    parents: torch.Tensor,
+    side: str = "left",
+) -> torch.Tensor:
+    """Compute the global rotation of the wrist joint via forward kinematics.
+
+    SMPL-X body_pose contains *local* rotations relative to each joint's parent.
+    MANO ``global_orient`` is the *absolute* wrist rotation in camera space.
+    To compare them we must chain all rotations from root to wrist.
+
+    Args:
+        global_orient: (3,) axis-angle for joint 0 (pelvis / root).
+        body_pose: (63,) axis-angle body_pose (21 joints × 3).
+        parents: (J,) SMPL-X kinematic tree parent indices.
+        side: ``"left"`` (joint 20) or ``"right"`` (joint 21).
+
+    Returns:
+        (3, 3) global rotation matrix of the wrist joint (differentiable).
+    """
+    # Build per-joint rotation matrices
+    # Joint 0: global_orient
+    R_root = axis_angle_to_rotmat_torch(global_orient)
+
+    # body_pose covers joints 1..21 (indices 0..20 in the 63-dim vector)
+    # body_pose_index = (smplx_joint - 1) * 3
+    joint_rotmats = {}
+    joint_rotmats[0] = R_root
+    for j in range(1, 22):
+        aa_j = body_pose[(j - 1) * 3 : j * 3]
+        joint_rotmats[j] = axis_angle_to_rotmat_torch(aa_j)
+
+    # Kinematic chain from root to wrist
+    wrist_joint = 20 if side == "left" else 21
+    # Collect ancestor chain (wrist -> ... -> root)
+    chain = []
+    j = wrist_joint
+    while j >= 0:
+        chain.append(j)
+        j = int(parents[j].item()) if j > 0 else -1
+    chain.reverse()  # root -> ... -> wrist
+
+    # Accumulate global rotation
+    R_global = joint_rotmats[chain[0]]
+    for j in chain[1:]:
+        R_global = R_global @ joint_rotmats[j]
+    return R_global
+
+
 def cam_to_opengl(pts):
     """Convert points from camera convention (y-down, z-forward) to OpenGL (y-up, z-backward)."""
     out = pts.clone()
     out[..., 1] *= -1.0
     out[..., 2] *= -1.0
     return out
+
+
+def rotmat_cam_to_opengl(R: torch.Tensor) -> torch.Tensor:
+    """Convert a rotation matrix from camera convention to OpenGL convention.
+
+    Camera: x-right, y-down, z-forward.
+    OpenGL: x-right, y-up,   z-backward.
+
+    The coordinate transform is C = diag(1, -1, -1), so:
+        R_opengl = C @ R_cam @ C^T = C @ R_cam @ C   (since C is symmetric and involutory)
+
+    This flips the sign of the off-diagonal blocks that mix the y/z axes with x,
+    effectively re-expressing the same physical rotation in the OpenGL frame.
+    """
+    C = torch.diag(torch.tensor([1.0, -1.0, -1.0], device=R.device, dtype=R.dtype))
+    return C @ R @ C
+
+
+def aa_cam_to_opengl(aa: torch.Tensor) -> torch.Tensor:
+    """Convert axis-angle rotation from camera convention to OpenGL convention.
+
+    Converts axis-angle -> rotmat, applies coordinate transform, converts back.
+    """
+    R_cam = axis_angle_to_rotmat_torch(aa)
+    R_gl = rotmat_cam_to_opengl(R_cam)
+    # Convert back to axis-angle using Rodrigues
+    from cv2 import Rodrigues as cv2Rodrigues
+    aa_np, _ = cv2Rodrigues(R_gl.detach().cpu().numpy().astype(np.float64))
+    return torch.as_tensor(aa_np.reshape(3), device=aa.device, dtype=aa.dtype)
 
 
 def opengl_to_cam(pts):
@@ -559,6 +646,14 @@ class ContactOptimizer:
         self._hand_kp_right = None
         self._mp_to_smplx_left = None   # (21,) SMPL-X joint indices
         self._mp_to_smplx_right = None
+
+        # MANO hand pose priors from HaMeR (axis-angle, 45-dim per hand)
+        self._mano_hand_pose_left = None   # dict: frame_idx -> (45,) tensor
+        self._mano_hand_pose_right = None
+        # MANO global_orient (wrist orientation, axis-angle 3-dim per hand)
+        self._mano_global_orient_left = None   # dict: frame_idx -> (3,) tensor
+        self._mano_global_orient_right = None
+
         if cfg.hand_keypoints_file and Path(cfg.hand_keypoints_file).exists():
             kp_data = np.load(cfg.hand_keypoints_file)
             kp_frame_indices = kp_data["frame_indices"]
@@ -569,20 +664,56 @@ class ContactOptimizer:
             self._mp_to_smplx_left = kp_data["mp_to_smplx_left"]   # (21,)
             self._mp_to_smplx_right = kp_data["mp_to_smplx_right"]
 
+            # Check if MANO parameters are available (HaMeR output)
+            has_mano = "left_mano_hand_pose" in kp_data
+
             self._hand_kp_left = {}
             self._hand_kp_right = {}
+            if has_mano:
+                self._mano_hand_pose_left = {}
+                self._mano_hand_pose_right = {}
+                self._mano_global_orient_left = {}
+                self._mano_global_orient_right = {}
             for i, fidx in enumerate(kp_frame_indices):
                 fidx = int(fidx)
                 if left_det[i]:
                     self._hand_kp_left[fidx] = torch.as_tensor(
                         left_kps[i, :, :2], device=self.device, dtype=torch.float32,
                     )  # (21, 2)
+                    if has_mano:
+                        self._mano_hand_pose_left[fidx] = torch.as_tensor(
+                            kp_data["left_mano_hand_pose"][i],
+                            device=self.device, dtype=torch.float32,
+                        )  # (45,)
+                        # Store MANO global_orient as-is (already mirrored for
+                        # left hand by the extract script).  The Rx180 correction
+                        # is applied downstream when computing wrist local pose.
+                        self._mano_global_orient_left[fidx] = torch.as_tensor(
+                            kp_data["left_mano_global_orient"][i],
+                            device=self.device, dtype=torch.float32,
+                        )  # (3,) axis-angle
                 if right_det[i]:
                     self._hand_kp_right[fidx] = torch.as_tensor(
                         right_kps[i, :, :2], device=self.device, dtype=torch.float32,
                     )  # (21, 2)
+                    if has_mano:
+                        self._mano_hand_pose_right[fidx] = torch.as_tensor(
+                            kp_data["right_mano_hand_pose"][i],
+                            device=self.device, dtype=torch.float32,
+                        )  # (45,)
+                        self._mano_global_orient_right[fidx] = torch.as_tensor(
+                            kp_data["right_mano_global_orient"][i],
+                            device=self.device, dtype=torch.float32,
+                        )  # (3,) axis-angle
             print(f"Loaded hand keypoints: left={len(self._hand_kp_left)} frames, "
                   f"right={len(self._hand_kp_right)} frames")
+            if has_mano:
+                print(f"Loaded MANO hand pose priors: "
+                      f"left={len(self._mano_hand_pose_left)} frames, "
+                      f"right={len(self._mano_hand_pose_right)} frames")
+                print(f"Loaded MANO global orient priors: "
+                      f"left={len(self._mano_global_orient_left)} frames, "
+                      f"right={len(self._mano_global_orient_right)} frames")
 
     @staticmethod
     def _find_smplx_npz(model_path: str, gender: str, ext: str) -> str | None:
@@ -730,6 +861,14 @@ class ContactOptimizer:
         loss_log: dict[str, float],
         iteration: int,
         debug_dir: Path,
+        smpl_orient: torch.Tensor | None = None,
+        smpl_pose: torch.Tensor | None = None,
+        smpl_transl: torch.Tensor | None = None,
+        left_hand_pose: torch.Tensor | None = None,
+        right_hand_pose: torch.Tensor | None = None,
+        out_params: dict | None = None,
+        seq_i: int = 0,
+        frame_idx: int = -1,
     ) -> None:
         """Render a detailed debug image for a single optimization iteration.
 
@@ -900,8 +1039,274 @@ class ContactOptimizer:
                          cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
             ly += 18
 
+        # --- Render solid mesh column (no overlay) via pyrender ---
+        mesh_col = self._render_mesh_column(h, w, K, hv_np, obj_verts)
+
+        # --- Render MANO-replaced human mesh column ---
+        mano_col = self._render_mano_replaced_column(
+            h, w, K,
+            smpl_orient, smpl_pose, smpl_transl,
+            left_hand_pose, right_hand_pose,
+            out_params, seq_i, frame_idx,
+        )
+
+        # Concatenate all columns side by side
+        combined = np.concatenate([canvas, mesh_col, mano_col], axis=1)
+
         debug_dir.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(debug_dir / f"iter_{iteration:04d}.png"), canvas)
+        cv2.imwrite(str(debug_dir / f"iter_{iteration:04d}.png"), combined)
+
+    def _render_mesh_column(
+        self,
+        h: int,
+        w: int,
+        K: np.ndarray,
+        human_verts_opengl: np.ndarray,
+        obj_verts_opengl: torch.Tensor | None,
+    ) -> np.ndarray:
+        """Render human and object meshes on a dark background using pyrender.
+
+        Args:
+            h, w: Image dimensions.
+            K: (3, 3) camera intrinsics.
+            human_verts_opengl: (V, 3) human vertices in OpenGL convention.
+            obj_verts_opengl: (V, 3) object vertices in OpenGL convention, or None.
+
+        Returns:
+            (h, w, 3) uint8 BGR image with rendered meshes.
+        """
+        try:
+            import pyrender
+            import trimesh as _trimesh
+
+            focal = 0.5 * (K[0, 0] + K[1, 1])
+            cx, cy = K[0, 2], K[1, 2]
+
+            # Human mesh
+            human_faces_np = np.asarray(self.smpl_model.faces, dtype=np.int32)
+            human_tm = _trimesh.Trimesh(
+                human_verts_opengl.copy(), human_faces_np.copy(), process=False,
+            )
+            human_mat = pyrender.MetallicRoughnessMaterial(
+                metallicFactor=0.0, alphaMode="OPAQUE",
+                baseColorFactor=(0.85882353, 0.74117647, 0.65098039, 1.0),
+            )
+            human_mesh = pyrender.Mesh.from_trimesh(human_tm, material=human_mat)
+
+            scene = pyrender.Scene(
+                bg_color=[0.12, 0.12, 0.12, 1.0],
+                ambient_light=(0.3, 0.3, 0.3),
+            )
+            scene.add(human_mesh, "human")
+
+            # Object mesh
+            if obj_verts_opengl is not None:
+                ov_np = obj_verts_opengl.detach().cpu().numpy() if isinstance(
+                    obj_verts_opengl, torch.Tensor) else obj_verts_opengl
+                obj_faces_np = np.asarray(
+                    self.obj_canonical_mesh.faces, dtype=np.int32,
+                )
+                obj_tm = _trimesh.Trimesh(
+                    ov_np.copy(), obj_faces_np.copy(), process=False,
+                )
+                obj_mat = pyrender.MetallicRoughnessMaterial(
+                    metallicFactor=0.0, alphaMode="OPAQUE",
+                    baseColorFactor=(0.9, 0.75, 0.5, 1.0),
+                )
+                obj_mesh = pyrender.Mesh.from_trimesh(obj_tm, material=obj_mat)
+                scene.add(obj_mesh, "object")
+
+            camera = pyrender.IntrinsicsCamera(
+                fx=focal, fy=focal, cx=cx, cy=cy, zfar=1e12,
+            )
+            scene.add(camera, pose=np.eye(4))
+
+            # Lights
+            try:
+                import importlib.util as _ilu
+                _rpath = (Path(__file__).resolve().parent.parent
+                          / "tools" / "renderer.py")
+                _spec = _ilu.spec_from_file_location("_renderer_mod", str(_rpath))
+                _mod = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)
+                for node in _mod.create_raymond_lights():
+                    scene.add_node(node)
+            except Exception:
+                light = pyrender.DirectionalLight(color=np.ones(3), intensity=2.0)
+                scene.add(light, pose=np.eye(4))
+
+            renderer = pyrender.OffscreenRenderer(
+                viewport_width=w, viewport_height=h,
+            )
+            color, _ = renderer.render(scene, flags=pyrender.RenderFlags.RGBA)
+            renderer.delete()
+
+            # Convert RGBA (RGB order) to BGR for cv2
+            color_bgr = cv2.cvtColor(color[:, :, :3], cv2.COLOR_RGB2BGR)
+            return color_bgr
+        except Exception as e:
+            # Fallback: return dark placeholder if pyrender fails
+            fallback = np.full((h, w, 3), 30, dtype=np.uint8)
+            cv2.putText(fallback, f"pyrender error: {e}", (10, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+            return fallback
+
+    def _render_mano_replaced_column(
+        self,
+        h: int,
+        w: int,
+        K: np.ndarray,
+        smpl_orient: torch.Tensor | None,
+        smpl_pose: torch.Tensor | None,
+        smpl_transl: torch.Tensor | None,
+        left_hand_pose: torch.Tensor | None,
+        right_hand_pose: torch.Tensor | None,
+        out_params: dict | None,
+        seq_i: int,
+        frame_idx: int,
+    ) -> np.ndarray:
+        """Render human mesh with MANO hand/wrist params replacing SMPLX.
+
+        Replaces:
+        - left/right_hand_pose with MANO hand_pose predictions
+        - body_pose wrist slots with local rotation derived from MANO global_orient
+
+        Returns (h, w, 3) uint8 BGR image.
+        """
+        cfg = self.cfg
+        # Guard: need SMPL params and MANO data
+        if (smpl_orient is None or smpl_pose is None or smpl_transl is None
+                or out_params is None
+                or not hasattr(self, '_mano_hand_pose_left')
+                or self._mano_hand_pose_left is None):
+            fallback = np.full((h, w, 3), 30, dtype=np.uint8)
+            cv2.putText(fallback, "No MANO data", (10, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            return fallback
+
+        try:
+            # Start from current body_pose, replace wrist + hand
+            body_pose_m = smpl_pose.detach().clone()  # (1, 63)
+
+            left_wrist_start = 19 * 3   # 57
+            right_wrist_start = 20 * 3  # 60
+
+            # Replace hand poses with MANO predictions
+            lhp = left_hand_pose.detach().clone() if left_hand_pose is not None else None
+            rhp = right_hand_pose.detach().clone() if right_hand_pose is not None else None
+
+            if frame_idx in self._mano_hand_pose_left:
+                lhp = self._mano_hand_pose_left[frame_idx].unsqueeze(0)  # (1, 45)
+            if (self._mano_hand_pose_right is not None
+                    and frame_idx in self._mano_hand_pose_right):
+                rhp = self._mano_hand_pose_right[frame_idx].unsqueeze(0)  # (1, 45)
+
+            # Replace wrist local rotation from MANO global_orient
+            # Following Mano2SmplX: apply Rx180 to MANO global_orient,
+            # then compute wrist_local = inv(elbow_global) @ corrected_mano.
+            smpl_parents = self.smpl_model.parents
+            # Rx(pi) = diag(1, -1, -1) rotation matrix
+            Rx180 = torch.tensor(
+                [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+                device=self.device, dtype=torch.float32,
+            )
+
+            if (self._mano_global_orient_left is not None
+                    and frame_idx in self._mano_global_orient_left):
+                R_mano_l = axis_angle_to_rotmat_torch(
+                    self._mano_global_orient_left[frame_idx])
+                R_mano_l = Rx180 @ R_mano_l
+                # Compute elbow (parent of wrist) global rotation
+                R_elbow_l = self._compute_parent_global_rotation(
+                    smpl_orient[0], body_pose_m[0], smpl_parents, side="left")
+                R_local_l = R_elbow_l.T @ R_mano_l
+                aa_l = self._rotmat_to_aa_torch(R_local_l)
+                body_pose_m[0, left_wrist_start:left_wrist_start + 3] = aa_l
+
+            if (self._mano_global_orient_right is not None
+                    and frame_idx in self._mano_global_orient_right):
+                R_mano_r = axis_angle_to_rotmat_torch(
+                    self._mano_global_orient_right[frame_idx])
+                R_mano_r = Rx180 @ R_mano_r
+                R_elbow_r = self._compute_parent_global_rotation(
+                    smpl_orient[0], body_pose_m[0], smpl_parents, side="right")
+                R_local_r = R_elbow_r.T @ R_mano_r
+                aa_r = self._rotmat_to_aa_torch(R_local_r)
+                body_pose_m[0, right_wrist_start:right_wrist_start + 3] = aa_r
+
+            # Forward SMPL with MANO-replaced params
+            kw = build_smpl_kwargs(
+                out_params, seq_i, cfg.smpl_model_type,
+                self.smpl_model, cfg.device,
+            )
+            kw["transl"] = smpl_transl.detach()
+            kw["global_orient"] = smpl_orient.detach()
+            kw["body_pose"] = body_pose_m
+            if lhp is not None:
+                kw["left_hand_pose"] = lhp
+            if rhp is not None:
+                kw["right_hand_pose"] = rhp
+
+            smpl_out_m = self.smpl_model(**kw)
+            mano_verts = smpl_out_m.vertices[0].detach().cpu().numpy()
+
+            # Render only human mesh (no object) on dark background
+            return self._render_mesh_column(h, w, K, mano_verts, None)
+
+        except Exception as e:
+            fallback = np.full((h, w, 3), 30, dtype=np.uint8)
+            cv2.putText(fallback, f"MANO err: {e}", (10, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1)
+            return fallback
+
+    @staticmethod
+    def _compute_parent_global_rotation(
+        global_orient: torch.Tensor,
+        body_pose: torch.Tensor,
+        parents: torch.Tensor,
+        side: str = "left",
+    ) -> torch.Tensor:
+        """Compute the *parent's* global rotation for the wrist joint.
+
+        This is the product of all rotations from root to the wrist's parent,
+        excluding the wrist itself.
+        """
+        R_root = axis_angle_to_rotmat_torch(global_orient)
+        joint_rotmats = {0: R_root}
+        for j in range(1, 22):
+            aa_j = body_pose[(j - 1) * 3 : j * 3]
+            joint_rotmats[j] = axis_angle_to_rotmat_torch(aa_j)
+
+        wrist_joint = 20 if side == "left" else 21
+        # Build chain root -> ... -> wrist
+        chain = []
+        j = wrist_joint
+        while j >= 0:
+            chain.append(j)
+            j = int(parents[j].item()) if j > 0 else -1
+        chain.reverse()
+
+        # Accumulate global rotation up to (but NOT including) wrist
+        R_global = joint_rotmats[chain[0]]
+        for j in chain[1:-1]:  # exclude last element (wrist itself)
+            R_global = R_global @ joint_rotmats[j]
+        return R_global
+
+    @staticmethod
+    def _rotmat_to_aa_torch(R: torch.Tensor) -> torch.Tensor:
+        """Convert a 3x3 rotation matrix to axis-angle (3,) tensor."""
+        # Use Rodrigues formula inverse
+        cos_angle = (R.trace() - 1.0) / 2.0
+        cos_angle = cos_angle.clamp(-1.0, 1.0)
+        angle = torch.acos(cos_angle)
+        if angle.abs() < 1e-6:
+            return torch.zeros(3, device=R.device, dtype=R.dtype)
+        axis = torch.stack([
+            R[2, 1] - R[1, 2],
+            R[0, 2] - R[2, 0],
+            R[1, 0] - R[0, 1],
+        ]) / (2.0 * torch.sin(angle))
+        return axis * angle
 
     def _render_frame_preview(
         self,
@@ -1048,6 +1453,82 @@ class ContactOptimizer:
                         (self.num_frames, hand_pose_dim), dtype=np.float32,
                     )
 
+            # Initialize hand pose from HaMeR MANO predictions when available
+            # and the existing value is all zeros (i.e. not yet estimated).
+            # Also initialize wrist local rotation using Mano2SmplX logic.
+            if cfg.mano_init_hand_pose and self._mano_hand_pose_left is not None:
+                from scipy.spatial.transform import Rotation as _Rot
+                Rx180_np = _Rot.from_rotvec([np.pi, 0, 0]).as_matrix()
+
+                for seq_i_init in range(self.num_frames):
+                    fidx_init = int(self.frame_indices[seq_i_init])
+
+                    # Build full body pose for FK
+                    go_init = out_params["global_orient"][seq_i_init]
+                    bp_init = out_params["body_pose"][seq_i_init]
+                    full_pose = np.concatenate([
+                        go_init.reshape(1, 3), bp_init.reshape(21, 3),
+                    ], axis=0)  # (22, 3)
+
+                    if (fidx_init in self._mano_hand_pose_left
+                            and np.allclose(out_params["left_hand_pose"][seq_i_init], 0)):
+                        out_params["left_hand_pose"][seq_i_init] = (
+                            self._mano_hand_pose_left[fidx_init].cpu().numpy()
+                        )
+                    # Initialize left wrist from MANO global_orient
+                    if (self._mano_global_orient_left is not None
+                            and fidx_init in self._mano_global_orient_left):
+                        mano_go_l = self._mano_global_orient_left[fidx_init].cpu().numpy()
+                        R_mano_l = _Rot.from_rotvec(mano_go_l).as_matrix()
+                        R_mano_l = Rx180_np @ R_mano_l
+                        # Elbow global rotation (joint 18)
+                        R_elbow_l = np.eye(3)
+                        chain_l = []
+                        j = 18
+                        while j != -1:
+                            chain_l.append(j)
+                            j = int(self.smpl_model.parents[j].item()) if j > 0 else -1
+                        chain_l.reverse()
+                        for jj in chain_l:
+                            R_elbow_l = R_elbow_l @ _Rot.from_rotvec(full_pose[jj]).as_matrix()
+                        R_local_l = np.linalg.inv(R_elbow_l) @ R_mano_l
+                        out_params["body_pose"][seq_i_init, 57:60] = (
+                            _Rot.from_matrix(R_local_l).as_rotvec()
+                        )
+
+                    if (self._mano_hand_pose_right is not None
+                            and fidx_init in self._mano_hand_pose_right
+                            and np.allclose(out_params["right_hand_pose"][seq_i_init], 0)):
+                        out_params["right_hand_pose"][seq_i_init] = (
+                            self._mano_hand_pose_right[fidx_init].cpu().numpy()
+                        )
+                    # Initialize right wrist from MANO global_orient
+                    if (self._mano_global_orient_right is not None
+                            and fidx_init in self._mano_global_orient_right):
+                        mano_go_r = self._mano_global_orient_right[fidx_init].cpu().numpy()
+                        R_mano_r = _Rot.from_rotvec(mano_go_r).as_matrix()
+                        R_mano_r = Rx180_np @ R_mano_r
+                        R_elbow_r = np.eye(3)
+                        chain_r = []
+                        j = 19
+                        while j != -1:
+                            chain_r.append(j)
+                            j = int(self.smpl_model.parents[j].item()) if j > 0 else -1
+                        chain_r.reverse()
+                        for jj in chain_r:
+                            R_elbow_r = R_elbow_r @ _Rot.from_rotvec(full_pose[jj]).as_matrix()
+                        R_local_r = np.linalg.inv(R_elbow_r) @ R_mano_r
+                        out_params["body_pose"][seq_i_init, 60:63] = (
+                            _Rot.from_matrix(R_local_r).as_rotvec()
+                        )
+                n_init_l = sum(1 for si in range(self.num_frames)
+                               if int(self.frame_indices[si]) in self._mano_hand_pose_left)
+                n_init_r = sum(1 for si in range(self.num_frames)
+                               if self._mano_hand_pose_right is not None
+                               and int(self.frame_indices[si]) in self._mano_hand_pose_right)
+                print(f"Initialized hand pose from HaMeR MANO: "
+                      f"left={n_init_l}, right={n_init_r} frames")
+
         obj_aa_list = []
         obj_trans_list = []
 
@@ -1148,6 +1629,9 @@ class ContactOptimizer:
                 debug_dir = output_dir / "debug_iterations"
                 # Remove old debug images
                 for p in sorted(debug_dir.glob("iter_*.png")) if debug_dir.exists() else []:
+                    p.unlink()
+                refine_debug_dir = output_dir / "debug_refine_iterations"
+                for p in sorted(refine_debug_dir.glob("iter_*.png")) if refine_debug_dir.exists() else []:
                     p.unlink()
 
             # Initial SMPL pose for regularization
@@ -1324,7 +1808,59 @@ class ContactOptimizer:
                         loss = loss + cfg.w_hand_keypoints * l_kp
                         loss_log["hKP"] = l_kp.item()
 
-                # 7. SMPL temporal smoothness
+                # 6e. MANO hand pose prior from HaMeR — pull towards predicted 3D pose
+                if cfg.w_mano_hand_prior > 0 and self._mano_hand_pose_left is not None:
+                    l_mano = torch.tensor(0.0, device=cfg.device)
+                    if left_hand_pose is not None and frame_idx in self._mano_hand_pose_left:
+                        mano_target_l = self._mano_hand_pose_left[frame_idx]
+                        l_mano = l_mano + (left_hand_pose.reshape(-1) - mano_target_l).pow(2).sum()
+                    if (right_hand_pose is not None
+                            and self._mano_hand_pose_right is not None
+                            and frame_idx in self._mano_hand_pose_right):
+                        mano_target_r = self._mano_hand_pose_right[frame_idx]
+                        l_mano = l_mano + (right_hand_pose.reshape(-1) - mano_target_r).pow(2).sum()
+                    if l_mano.item() > 0:
+                        loss = loss + cfg.w_mano_hand_prior * l_mano
+                        loss_log["hMANO"] = l_mano.item()
+
+                # 6f. MANO wrist orientation prior from HaMeR — compare
+                # wrist local rotation with MANO-derived wrist local rotation.
+                # Following Mano2SmplX: apply Rx180 to MANO global_orient,
+                # then wrist_local_target = inv(elbow_global) @ Rx180 @ mano_go.
+                # Compare with actual wrist local rotation from body_pose.
+                if cfg.w_mano_wrist_prior > 0 and self._mano_global_orient_left is not None:
+                    l_mwrist = torch.tensor(0.0, device=cfg.device)
+                    smpl_parents = self.smpl_model.parents
+                    Rx180 = torch.tensor(
+                        [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+                        device=cfg.device, dtype=torch.float32,
+                    )
+                    if frame_idx in self._mano_global_orient_left:
+                        # Compute target wrist local rotation
+                        R_mano_l = axis_angle_to_rotmat_torch(
+                            self._mano_global_orient_left[frame_idx])
+                        R_mano_l = Rx180 @ R_mano_l
+                        R_elbow_l = self._compute_parent_global_rotation(
+                            smpl_orient[0], smpl_pose[0], smpl_parents, side="left")
+                        R_target_local_l = R_elbow_l.T @ R_mano_l
+                        # Actual wrist local rotation from body_pose
+                        R_wrist_local_l = axis_angle_to_rotmat_torch(
+                            smpl_pose[0, 57:60])  # joint 20 = left wrist
+                        l_mwrist = l_mwrist + (R_wrist_local_l - R_target_local_l).pow(2).sum()
+                    if (self._mano_global_orient_right is not None
+                            and frame_idx in self._mano_global_orient_right):
+                        R_mano_r = axis_angle_to_rotmat_torch(
+                            self._mano_global_orient_right[frame_idx])
+                        R_mano_r = Rx180 @ R_mano_r
+                        R_elbow_r = self._compute_parent_global_rotation(
+                            smpl_orient[0], smpl_pose[0], smpl_parents, side="right")
+                        R_target_local_r = R_elbow_r.T @ R_mano_r
+                        R_wrist_local_r = axis_angle_to_rotmat_torch(
+                            smpl_pose[0, 60:63])  # joint 21 = right wrist
+                        l_mwrist = l_mwrist + (R_wrist_local_r - R_target_local_r).pow(2).sum()
+                    if l_mwrist.item() > 0:
+                        loss = loss + cfg.w_mano_wrist_prior * l_mwrist
+                        loss_log["hWrst"] = l_mwrist.item()
                 if prev_smpl_transl is not None and cfg.w_temporal_smpl > 0:
                     l_smpl_tmp = (smpl_transl - prev_smpl_transl).pow(2).sum()
                     loss = loss + cfg.w_temporal_smpl * l_smpl_tmp
@@ -1347,6 +1883,14 @@ class ContactOptimizer:
                             torch.as_tensor(obj_depth_pts, device=cfg.device,
                                             dtype=torch.float32) if obj_depth_pts is not None else None,
                             loss_log, it, debug_dir,
+                            smpl_orient=smpl_orient,
+                            smpl_pose=smpl_pose,
+                            smpl_transl=smpl_transl,
+                            left_hand_pose=left_hand_pose,
+                            right_hand_pose=right_hand_pose,
+                            out_params=out_params,
+                            seq_i=seq_i,
+                            frame_idx=frame_idx,
                         )
 
             # ============================================================
@@ -1543,8 +2087,76 @@ class ContactOptimizer:
                             r_loss = r_loss + cfg.w_refine_hand_keypoints * l_rkp
                             r_log["rKP"] = l_rkp.item()
 
+                    # R8. MANO hand pose prior from HaMeR — regularize towards predicted 3D pose
+                    if cfg.w_refine_mano_hand_prior > 0 and self._mano_hand_pose_left is not None:
+                        l_rmano = torch.tensor(0.0, device=cfg.device)
+                        if frame_idx in self._mano_hand_pose_left:
+                            mano_target_l = self._mano_hand_pose_left[frame_idx]
+                            l_rmano = l_rmano + (left_hand_refine.reshape(-1) - mano_target_l).pow(2).sum()
+                        if (self._mano_hand_pose_right is not None
+                                and frame_idx in self._mano_hand_pose_right):
+                            mano_target_r = self._mano_hand_pose_right[frame_idx]
+                            l_rmano = l_rmano + (right_hand_refine.reshape(-1) - mano_target_r).pow(2).sum()
+                        if l_rmano.item() > 0:
+                            r_loss = r_loss + cfg.w_refine_mano_hand_prior * l_rmano
+                            r_log["rMANO"] = l_rmano.item()
+
+                    # R9. MANO wrist orientation prior from HaMeR — compare
+                    # wrist local rotation with MANO-derived target.
+                    if cfg.w_refine_mano_wrist_prior > 0 and self._mano_global_orient_left is not None:
+                        l_rwrist = torch.tensor(0.0, device=cfg.device)
+                        smpl_parents = self.smpl_model.parents
+                        Rx180 = torch.tensor(
+                            [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+                            device=cfg.device, dtype=torch.float32,
+                        )
+                        if frame_idx in self._mano_global_orient_left:
+                            R_mano_l = axis_angle_to_rotmat_torch(
+                                self._mano_global_orient_left[frame_idx])
+                            R_mano_l = Rx180 @ R_mano_l
+                            R_elbow_l = self._compute_parent_global_rotation(
+                                smpl_orient_fix[0], body_pose_r[0], smpl_parents, side="left")
+                            R_target_local_l = R_elbow_l.T @ R_mano_l
+                            R_wrist_local_l = axis_angle_to_rotmat_torch(
+                                body_pose_r[0, left_wrist_start:left_wrist_start+3])
+                            l_rwrist = l_rwrist + (R_wrist_local_l - R_target_local_l).pow(2).sum()
+                        if (self._mano_global_orient_right is not None
+                                and frame_idx in self._mano_global_orient_right):
+                            R_mano_r = axis_angle_to_rotmat_torch(
+                                self._mano_global_orient_right[frame_idx])
+                            R_mano_r = Rx180 @ R_mano_r
+                            R_elbow_r = self._compute_parent_global_rotation(
+                                smpl_orient_fix[0], body_pose_r[0], smpl_parents, side="right")
+                            R_target_local_r = R_elbow_r.T @ R_mano_r
+                            R_wrist_local_r = axis_angle_to_rotmat_torch(
+                                body_pose_r[0, right_wrist_start:right_wrist_start+3])
+                            l_rwrist = l_rwrist + (R_wrist_local_r - R_target_local_r).pow(2).sum()
+                        if l_rwrist.item() > 0:
+                            r_loss = r_loss + cfg.w_refine_mano_wrist_prior * l_rwrist
+                            r_log["rWrst"] = l_rwrist.item()
+
                     r_loss.backward()
                     refine_opt.step()
+
+                    # Debug image for refinement stage
+                    if (debug_dir is not None
+                            and frame_bgr is not None
+                            and r_it % cfg.debug_iter_interval == 0):
+                        with torch.no_grad():
+                            refine_debug_dir = debug_dir.parent / "debug_refine_iterations"
+                            self._render_debug_iteration(
+                                frame_bgr, K, human_verts_r, obj_verts_fix,
+                                None, None,
+                                r_log, r_it, refine_debug_dir,
+                                smpl_orient=smpl_orient_fix,
+                                smpl_pose=body_pose_r,
+                                smpl_transl=smpl_transl_fix,
+                                left_hand_pose=left_hand_refine,
+                                right_hand_pose=right_hand_refine,
+                                out_params=out_params,
+                                seq_i=seq_i,
+                                frame_idx=frame_idx,
+                            )
 
                 # Copy refined hand poses back
                 left_hand_pose = left_hand_refine

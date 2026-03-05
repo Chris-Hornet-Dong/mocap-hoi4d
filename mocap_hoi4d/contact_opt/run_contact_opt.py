@@ -55,7 +55,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--model-ext", default="npz", choices=["npz", "pkl"])
     ap.add_argument("--num-betas", type=int, default=10)
     ap.add_argument("--use-pca", action="store_true")
-    ap.add_argument("--flat-hand-mean", action="store_true")
+    ap.add_argument("--flat-hand-mean", action="store_true", default=True)
+    ap.add_argument("--no-flat-hand-mean", dest="flat_hand_mean", action="store_false")
 
     # Optimization
     ap.add_argument("--num-iters", type=int, default=300)
@@ -123,6 +124,22 @@ def parse_args() -> argparse.Namespace:
                     help="Weight for 2D hand keypoint reprojection loss (main stage)")
     ap.add_argument("--w-refine-hand-keypoints", type=float, default=10.0,
                     help="Weight for 2D hand keypoint reprojection loss (refinement)")
+
+    # MANO hand pose prior from HaMeR
+    ap.add_argument("--w-mano-hand-prior", type=float, default=2.0,
+                    help="Weight for MANO 3D hand pose prior from HaMeR (main stage)")
+    ap.add_argument("--w-refine-mano-hand-prior", type=float, default=5.0,
+                    help="Weight for MANO 3D hand pose prior from HaMeR (refinement)")
+    ap.add_argument("--mano-init-hand-pose", action="store_true", default=True,
+                    help="Initialize SMPL-X hand pose from HaMeR MANO predictions")
+    ap.add_argument("--no-mano-init-hand-pose", dest="mano_init_hand_pose",
+                    action="store_false")
+
+    # MANO wrist orientation prior from HaMeR
+    ap.add_argument("--w-mano-wrist-prior", type=float, default=1.0,
+                    help="Weight for MANO wrist orientation prior from HaMeR (main stage)")
+    ap.add_argument("--w-refine-mano-wrist-prior", type=float, default=3.0,
+                    help="Weight for MANO wrist orientation prior from HaMeR (refinement)")
 
     ap.add_argument("--render-preview", action="store_true", default=True)
     ap.add_argument("--no-render-preview", dest="render_preview", action="store_false")
@@ -196,6 +213,11 @@ def main() -> None:
         hand_keypoints_file=os.path.expanduser(args.hand_keypoints_file) if args.hand_keypoints_file else "",
         w_hand_keypoints=args.w_hand_keypoints,
         w_refine_hand_keypoints=args.w_refine_hand_keypoints,
+        w_mano_hand_prior=args.w_mano_hand_prior,
+        w_refine_mano_hand_prior=args.w_refine_mano_hand_prior,
+        mano_init_hand_pose=args.mano_init_hand_pose,
+        w_mano_wrist_prior=args.w_mano_wrist_prior,
+        w_refine_mano_wrist_prior=args.w_refine_mano_wrist_prior,
         device=args.device,
         render_preview=args.render_preview,
         preview_fps=args.preview_fps,
@@ -228,6 +250,11 @@ def main() -> None:
     if cfg.hand_keypoints_file:
         print(f"  Hand keypoints: {cfg.hand_keypoints_file}, "
               f"w_main={cfg.w_hand_keypoints}, w_refine={cfg.w_refine_hand_keypoints}")
+        print(f"  MANO prior: w_main={cfg.w_mano_hand_prior}, "
+              f"w_refine={cfg.w_refine_mano_hand_prior}, "
+              f"init={cfg.mano_init_hand_pose}")
+        print(f"  MANO wrist prior: w_main={cfg.w_mano_wrist_prior}, "
+              f"w_refine={cfg.w_refine_mano_wrist_prior}")
     print("=" * 60)
 
     opt = ContactOptimizer(cfg)
