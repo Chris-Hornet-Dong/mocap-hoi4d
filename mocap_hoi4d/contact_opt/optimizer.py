@@ -26,12 +26,19 @@ from tqdm import trange
 
 from .contact_utils import (
     ContactIndices,
+    build_object_sdf_grid,
+    build_vertex_face_adjacency,
+    compute_vertex_normals,
     contact_coverage_loss,
     contact_loss,
     extract_contact_vertex_indices,
     hand_penetration_loss,
     non_contact_repulsion_loss,
     penetration_loss,
+    query_sdf,
+    sdf_contact_loss,
+    sdf_penetration_loss,
+    simplify_object_mesh,
 )
 
 _FRAME_RE = re.compile(r"(frame_)?(\d+)")
@@ -76,7 +83,8 @@ class ContactOptConfig:
     w_depth_human: float = 1.0
     w_depth_object: float = 1.0
     w_contact: float = 50.0
-    w_penetration: float = 1.0
+    w_penetration: float = 10.0
+    w_hand_penetration: float = 20.0
     w_smpl_pose_reg: float = 0.01
     w_hand_pose_reg: float = 0.001
     w_hand_pca_prior: float = 5.0
@@ -87,8 +95,13 @@ class ContactOptConfig:
     w_temporal_obj_rot: float = 0.5
 
     contact_threshold: float = 0.005
-    penetration_samples: int = 4000
+    penetration_samples: int = 5000
     max_depth_points: int = 3000
+    max_obj_vertices: int = 5000
+
+    # SDF-based penetration loss
+    sdf_resolution: int = 128
+    sdf_padding: float = 0.1
 
     # Hand refinement stage
     hand_refine_iters: int = 200
@@ -96,11 +109,11 @@ class ContactOptConfig:
     lr_wrist_refine: float = 5e-3
     w_refine_contact: float = 50.0
     w_refine_coverage: float = 30.0
-    w_refine_penetration: float = 10.0
+    w_refine_penetration: float = 30.0
     w_refine_pca: float = 0.5
     w_refine_wrist_reg: float = 1.0
-    w_refine_non_contact_repulsion: float = 20.0
-    refine_non_contact_threshold: float = 0.02
+    w_refine_non_contact_repulsion: float = 40.0
+    refine_non_contact_threshold: float = 0.025
     refine_contact_threshold: float = 0.005
     refine_pca_comps: int = 45
 
@@ -483,13 +496,6 @@ class ContactOptimizer:
         self.obj_canonical_mesh = trimesh.load(
             cfg.object_mesh_file, force="mesh", process=False,
         )
-        self.obj_canonical_verts = np.asarray(
-            self.obj_canonical_mesh.vertices, dtype=np.float32,
-        )
-        self.obj_faces = torch.as_tensor(
-            np.asarray(self.obj_canonical_mesh.faces, dtype=np.int64),
-            device=self.device, dtype=torch.long,
-        )
 
         # Load object poses
         self.obj_poses, self.obj_frame_ids = load_object_poses(cfg.object_pose_dir)
@@ -499,6 +505,40 @@ class ContactOptimizer:
         human_contact_mesh = trimesh.load(
             cfg.human_contact_mesh, force="mesh", process=False,
         )
+        object_contact_mesh = trimesh.load(
+            cfg.object_contact_mesh, force="mesh", process=False,
+        )
+
+        # Simplify object mesh if too many vertices, migrating contact colours
+        if cfg.max_obj_vertices > 0 and len(self.obj_canonical_mesh.vertices) > cfg.max_obj_vertices:
+            self.obj_canonical_mesh, object_contact_mesh = simplify_object_mesh(
+                self.obj_canonical_mesh, object_contact_mesh,
+                max_vertices=cfg.max_obj_vertices,
+            )
+
+        self.obj_canonical_verts = np.asarray(
+            self.obj_canonical_mesh.vertices, dtype=np.float32,
+        )
+        self.obj_faces = torch.as_tensor(
+            np.asarray(self.obj_canonical_mesh.faces, dtype=np.int64),
+            device=self.device, dtype=torch.long,
+        )
+        # Pre-compute vertex→face adjacency for object mesh (used by penetration loss)
+        self._obj_adj_faces = build_vertex_face_adjacency(
+            self.obj_faces,
+            num_verts=len(self.obj_canonical_mesh.vertices),
+        )
+
+        # Pre-compute SDF grid for canonical object mesh
+        self._sdf_grid, self._sdf_origin, self._sdf_scale = build_object_sdf_grid(
+            self.obj_canonical_mesh,
+            resolution=cfg.sdf_resolution,
+            padding=cfg.sdf_padding,
+        )
+        self._sdf_grid = self._sdf_grid.to(self.device)
+        self._sdf_origin = self._sdf_origin.to(self.device)
+        self._sdf_scale = self._sdf_scale.to(self.device)
+
         self.human_contact_ci = extract_contact_vertex_indices(human_contact_mesh)
         print(
             f"Human contact vertices: right={len(self.human_contact_ci.right)}"
@@ -506,9 +546,6 @@ class ContactOptimizer:
             f", total={len(self.human_contact_ci.all)}"
         )
 
-        object_contact_mesh = trimesh.load(
-            cfg.object_contact_mesh, force="mesh", process=False,
-        )
         self.object_contact_ci = extract_contact_vertex_indices(object_contact_mesh)
         print(
             f"Object contact vertices: right={len(self.object_contact_ci.right)}"
@@ -605,10 +642,11 @@ class ContactOptimizer:
                 )
                 print(f"Loaded refine PCA prior: {rn} components per hand")
 
-        # Compute hand vertex indices from LBS weights for hand refinement
+        # Compute hand vertex indices from LBS weights for hand penetration
+        # and hand refinement
         self._left_hand_vert_idx = None
         self._right_hand_vert_idx = None
-        if cfg.hand_refine_iters > 0 and cfg.smpl_model_type == "smplx":
+        if cfg.smpl_model_type == "smplx":
             lbs_w = self.smpl_model.lbs_weights  # (V, J)
             max_joint = lbs_w.argmax(dim=1).cpu().numpy()
             left_joints = [20] + list(range(25, 40))   # wrist + fingers
@@ -869,6 +907,8 @@ class ContactOptimizer:
         out_params: dict | None = None,
         seq_i: int = 0,
         frame_idx: int = -1,
+        obj_trans: torch.Tensor | None = None,
+        R_obj: torch.Tensor | None = None,
     ) -> None:
         """Render a detailed debug image for a single optimization iteration.
 
@@ -1050,8 +1090,23 @@ class ContactOptimizer:
             out_params, seq_i, frame_idx,
         )
 
+        # --- Render SDF slice column ---
+        sdf_col = self._render_sdf_slice_column(
+            h, w, K, human_verts, obj_verts,
+            obj_trans=obj_trans, R_obj=R_obj,
+        )
+
+        # --- Render SDF response highlight column ---
+        sdf_highlight_col = self._render_sdf_highlight_column(
+            h, w, K, human_verts, obj_verts,
+            obj_trans=obj_trans, R_obj=R_obj,
+        )
+
         # Concatenate all columns side by side
-        combined = np.concatenate([canvas, mesh_col, mano_col], axis=1)
+        combined = np.concatenate(
+            [canvas, mesh_col, mano_col, sdf_col, sdf_highlight_col],
+            axis=1,
+        )
 
         debug_dir.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(debug_dir / f"iter_{iteration:04d}.png"), combined)
@@ -1258,6 +1313,382 @@ class ContactOptimizer:
             cv2.putText(fallback, f"MANO err: {e}", (10, h // 2),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1)
             return fallback
+
+    def _render_normals_column(
+        self,
+        h: int,
+        w: int,
+        K: np.ndarray,
+        human_verts: torch.Tensor,
+        obj_verts: torch.Tensor | None,
+        which: str = "human",
+    ) -> np.ndarray:
+        """Render a mesh with vertex-normal arrows for contact / hand regions.
+
+        Args:
+            which: ``"human"`` or ``"object"``.
+
+        Returns:
+            (h, w, 3) uint8 BGR image.
+        """
+        canvas = np.full((h, w, 3), 30, dtype=np.uint8)
+
+        hv_np = human_verts.detach().cpu().numpy()
+        human_faces_t = torch.as_tensor(
+            np.asarray(self.smpl_model.faces, dtype=np.int64),
+            device=human_verts.device, dtype=torch.long,
+        )
+
+        if which == "human":
+            hv_2d = self._project_points_to_image(hv_np, K)
+            human_faces_np = np.asarray(self.smpl_model.faces, dtype=np.int32)
+            edges = np.vstack([
+                human_faces_np[:, [0, 1]],
+                human_faces_np[:, [1, 2]],
+                human_faces_np[:, [0, 2]],
+            ])
+            edges = np.unique(np.sort(edges, axis=1), axis=0)
+            idx = np.linspace(0, len(edges) - 1, min(3000, len(edges))).astype(int)
+            for i0, i1 in edges[idx]:
+                p0, p1 = hv_2d[i0], hv_2d[i1]
+                if p0[0] < -100 or p1[0] < -100:
+                    continue
+                cv2.line(canvas, tuple(p0), tuple(p1), (120, 100, 80), 1, cv2.LINE_AA)
+
+            vnormals = compute_vertex_normals(human_verts, human_faces_t)
+            vnormals_np = vnormals.detach().cpu().numpy()
+
+            normal_scale = 0.03
+            groups = []
+            if len(self.human_contact_ci.right) > 0:
+                groups.append((self.human_contact_ci.right, (0, 0, 255), "R-contact"))
+            if len(self.human_contact_ci.left) > 0:
+                groups.append((self.human_contact_ci.left, (0, 255, 0), "L-contact"))
+            if self._left_hand_vert_idx is not None:
+                lh = self._left_hand_vert_idx.cpu().numpy()
+                groups.append((lh, (255, 200, 0), "L-hand"))
+            if self._right_hand_vert_idx is not None:
+                rh = self._right_hand_vert_idx.cpu().numpy()
+                groups.append((rh, (0, 200, 255), "R-hand"))
+
+            for vert_idx, color, _label in groups:
+                pts = hv_np[vert_idx]
+                nrm = vnormals_np[vert_idx]
+                tips = pts + nrm * normal_scale
+                pts_2d = self._project_points_to_image(pts, K)
+                tips_2d = self._project_points_to_image(tips, K)
+                n_draw = min(len(vert_idx), 200)
+                step = max(1, len(vert_idx) // n_draw)
+                for i in range(0, len(vert_idx), step):
+                    p, t = pts_2d[i], tips_2d[i]
+                    if p[0] < -100 or t[0] < -100:
+                        continue
+                    cv2.arrowedLine(canvas, tuple(p), tuple(t), color, 1,
+                                    cv2.LINE_AA, tipLength=0.3)
+
+            ly = 15
+            for _, color, label in groups:
+                cv2.putText(canvas, label, (5, ly),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA)
+                ly += 16
+            cv2.putText(canvas, "Human normals", (5, ly),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
+
+        elif which == "object" and obj_verts is not None:
+            ov_np = obj_verts.detach().cpu().numpy()
+            ov_2d = self._project_points_to_image(ov_np, K)
+            obj_faces_np = np.asarray(self.obj_canonical_mesh.faces, dtype=np.int32)
+            o_edges = np.vstack([
+                obj_faces_np[:, [0, 1]],
+                obj_faces_np[:, [1, 2]],
+                obj_faces_np[:, [0, 2]],
+            ])
+            o_edges = np.unique(np.sort(o_edges, axis=1), axis=0)
+            idx = np.linspace(0, len(o_edges) - 1, min(3000, len(o_edges))).astype(int)
+            for i0, i1 in o_edges[idx]:
+                p0, p1 = ov_2d[i0], ov_2d[i1]
+                if p0[0] < -100 or p1[0] < -100:
+                    continue
+                cv2.line(canvas, tuple(p0), tuple(p1), (0, 120, 0), 1, cv2.LINE_AA)
+
+            vnormals = compute_vertex_normals(obj_verts, self.obj_faces)
+            vnormals_np = vnormals.detach().cpu().numpy()
+
+            normal_scale = 0.02
+            groups = []
+            if len(self.object_contact_ci.right) > 0:
+                groups.append((self.object_contact_ci.right, (0, 0, 255), "R-contact"))
+            if len(self.object_contact_ci.left) > 0:
+                groups.append((self.object_contact_ci.left, (0, 255, 0), "L-contact"))
+            all_idx = np.arange(len(ov_np))
+            groups.append((all_idx, (180, 180, 180), "surface"))
+
+            for vert_idx, color, _label in groups:
+                pts = ov_np[vert_idx]
+                nrm = vnormals_np[vert_idx]
+                tips = pts + nrm * normal_scale
+                pts_2d = self._project_points_to_image(pts, K)
+                tips_2d = self._project_points_to_image(tips, K)
+                n_draw = min(len(vert_idx), 300)
+                step = max(1, len(vert_idx) // n_draw)
+                for i in range(0, len(vert_idx), step):
+                    p, t = pts_2d[i], tips_2d[i]
+                    if p[0] < -100 or t[0] < -100:
+                        continue
+                    cv2.arrowedLine(canvas, tuple(p), tuple(t), color, 1,
+                                    cv2.LINE_AA, tipLength=0.3)
+
+            ly = 15
+            for _, color, label in groups:
+                cv2.putText(canvas, label, (5, ly),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA)
+                ly += 16
+            cv2.putText(canvas, "Object normals", (5, ly),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
+
+        return canvas
+
+    def _render_sdf_slice_column(
+        self,
+        h: int,
+        w: int,
+        K: np.ndarray,
+        human_verts: torch.Tensor,
+        obj_verts: torch.Tensor | None,
+        obj_trans: torch.Tensor | None = None,
+        R_obj: torch.Tensor | None = None,
+    ) -> np.ndarray:
+        """Render the SDF field as a colour-coded cross-section at the object centroid.
+
+        Blue = outside (positive SDF), red = inside (negative SDF),
+        white = near zero (surface). Object wireframe overlaid in green.
+
+        Returns:
+            (h, w, 3) uint8 BGR image.
+        """
+        canvas = np.full((h, w, 3), 30, dtype=np.uint8)
+
+        if obj_verts is None or obj_trans is None or R_obj is None:
+            cv2.putText(canvas, "No SDF data", (10, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            return canvas
+
+        try:
+            device = human_verts.device
+            sdf_grid = self._sdf_grid
+            origin = self._sdf_origin
+            scale = self._sdf_scale
+
+            # Create a 2D grid of sample points in canonical object XY plane
+            # at the centroid Z
+            can_verts = torch.as_tensor(
+                self.obj_canonical_verts, device=device, dtype=torch.float32,
+            )
+            centroid = can_verts.mean(dim=0)
+
+            res = 128
+            xs = torch.linspace(origin[0].item(), (origin[0] + scale[0]).item(), res, device=device)
+            ys = torch.linspace(origin[1].item(), (origin[1] + scale[1]).item(), res, device=device)
+            gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+            gz = torch.full_like(gx, centroid[2].item())
+            slice_pts = torch.stack([gx, gy, gz], dim=-1).reshape(-1, 3)
+
+            sdf_vals = query_sdf(slice_pts, sdf_grid, origin, scale)
+            sdf_2d = sdf_vals.reshape(res, res).cpu().numpy()
+
+            # Colour map: inside (neg) = red, outside (pos) = blue, zero = white
+            max_abs = max(np.abs(sdf_2d).max(), 1e-6)
+            normed = np.clip(sdf_2d / max_abs, -1, 1)
+
+            # Build RGB image
+            sdf_img = np.zeros((res, res, 3), dtype=np.uint8)
+            # Outside (positive): blue
+            pos_mask = normed > 0
+            sdf_img[pos_mask, 0] = (255 * (1 - normed[pos_mask])).astype(np.uint8)  # B
+            sdf_img[pos_mask, 1] = (255 * (1 - normed[pos_mask])).astype(np.uint8)  # G
+            sdf_img[pos_mask, 2] = 255  # R stays 255 for blue in BGR? No — BGR: ch0=B
+            # Actually BGR: ch0=Blue, ch1=Green, ch2=Red
+            sdf_img_bgr = np.zeros((res, res, 3), dtype=np.uint8)
+            # Negative (inside) → red channel
+            neg_mask = normed < 0
+            intensity_neg = np.abs(normed[neg_mask])
+            sdf_img_bgr[neg_mask, 2] = 255  # Red
+            sdf_img_bgr[neg_mask, 1] = (255 * (1 - intensity_neg)).astype(np.uint8)
+            sdf_img_bgr[neg_mask, 0] = (255 * (1 - intensity_neg)).astype(np.uint8)
+            # Positive (outside) → blue channel
+            intensity_pos = normed[pos_mask]
+            sdf_img_bgr[pos_mask, 0] = 255  # Blue
+            sdf_img_bgr[pos_mask, 1] = (255 * (1 - intensity_pos)).astype(np.uint8)
+            sdf_img_bgr[pos_mask, 2] = (255 * (1 - intensity_pos)).astype(np.uint8)
+            # Zero → white
+            zero_mask = normed == 0
+            sdf_img_bgr[zero_mask] = 255
+
+            # Transpose for display (X=cols, Y=rows)
+            sdf_img_bgr = sdf_img_bgr.transpose(1, 0, 2)
+            # Flip Y so top = positive Y
+            sdf_img_bgr = sdf_img_bgr[::-1].copy()
+
+            # Resize to fit canvas
+            display_size = min(h, w) - 40
+            sdf_display = cv2.resize(sdf_img_bgr, (display_size, display_size),
+                                     interpolation=cv2.INTER_NEAREST)
+
+            # Place in canvas
+            y0 = (h - display_size) // 2
+            x0 = (w - display_size) // 2
+            canvas[y0:y0+display_size, x0:x0+display_size] = sdf_display
+
+            # Labels
+            cv2.putText(canvas, "SDF slice (XY at centroid Z)", (5, 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(canvas, f"range: [{sdf_2d.min():.4f}, {sdf_2d.max():.4f}]",
+                        (5, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.3, (200, 200, 200), 1, cv2.LINE_AA)
+            # Legend
+            cv2.putText(canvas, "RED=inside  BLUE=outside", (5, h - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.3, (200, 200, 200), 1, cv2.LINE_AA)
+
+        except Exception as e:
+            cv2.putText(canvas, f"SDF err: {e}", (10, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+
+        return canvas
+
+    def _render_sdf_highlight_column(
+        self,
+        h: int,
+        w: int,
+        K: np.ndarray,
+        human_verts: torch.Tensor,
+        obj_verts: torch.Tensor | None,
+        obj_trans: torch.Tensor | None = None,
+        R_obj: torch.Tensor | None = None,
+    ) -> np.ndarray:
+        """Render human mesh with SDF-responsive vertices highlighted.
+
+        - Red: vertices inside object (SDF < 0)
+        - Yellow: vertices in margin zone (0 <= SDF < margin)
+        - Gray wireframe: rest of human mesh
+
+        Object wireframe is overlaid in green.
+
+        Returns:
+            (h, w, 3) uint8 BGR image.
+        """
+        canvas = np.full((h, w, 3), 30, dtype=np.uint8)
+
+        if obj_trans is None or R_obj is None:
+            cv2.putText(canvas, "No SDF data", (10, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            return canvas
+
+        try:
+            device = human_verts.device
+            hv_np = human_verts.detach().cpu().numpy()
+            hv_2d = self._project_points_to_image(hv_np, K)
+
+            # Draw human wireframe (dim gray)
+            human_faces_np = np.asarray(self.smpl_model.faces, dtype=np.int32)
+            edges = np.vstack([
+                human_faces_np[:, [0, 1]],
+                human_faces_np[:, [1, 2]],
+                human_faces_np[:, [0, 2]],
+            ])
+            edges = np.unique(np.sort(edges, axis=1), axis=0)
+            idx = np.linspace(0, len(edges) - 1, min(3000, len(edges))).astype(int)
+            for i0, i1 in edges[idx]:
+                p0, p1 = hv_2d[i0], hv_2d[i1]
+                if p0[0] < -100 or p1[0] < -100:
+                    continue
+                cv2.line(canvas, tuple(p0), tuple(p1), (80, 80, 80), 1, cv2.LINE_AA)
+
+            # Draw object wireframe (green)
+            if obj_verts is not None:
+                ov_np = obj_verts.detach().cpu().numpy()
+                ov_2d = self._project_points_to_image(ov_np, K)
+                obj_faces_np = np.asarray(self.obj_canonical_mesh.faces, dtype=np.int32)
+                o_edges = np.vstack([
+                    obj_faces_np[:, [0, 1]],
+                    obj_faces_np[:, [1, 2]],
+                    obj_faces_np[:, [0, 2]],
+                ])
+                o_edges = np.unique(np.sort(o_edges, axis=1), axis=0)
+                oidx = np.linspace(0, len(o_edges) - 1, min(3000, len(o_edges))).astype(int)
+                for i0, i1 in o_edges[oidx]:
+                    p0, p1 = ov_2d[i0], ov_2d[i1]
+                    if p0[0] < -100 or p1[0] < -100:
+                        continue
+                    cv2.line(canvas, tuple(p0), tuple(p1), (0, 120, 0), 1, cv2.LINE_AA)
+
+            # Query SDF for all human vertices
+            human_verts_cam = cam_to_opengl(human_verts)
+            human_in_obj = (human_verts_cam - obj_trans) @ R_obj
+            sdf_vals = query_sdf(
+                human_in_obj, self._sdf_grid,
+                self._sdf_origin, self._sdf_scale,
+            )
+
+            margin = 0.005
+            inside_mask = (sdf_vals < 0).cpu().numpy()
+            margin_mask = ((sdf_vals >= 0) & (sdf_vals < margin)).cpu().numpy()
+            sdf_np = sdf_vals.cpu().numpy()
+
+            n_inside = inside_mask.sum()
+            n_margin = margin_mask.sum()
+
+            # Draw margin vertices (yellow circles)
+            margin_indices = np.where(margin_mask)[0]
+            for vi in margin_indices:
+                pt = hv_2d[vi]
+                if pt[0] < -100:
+                    continue
+                cv2.circle(canvas, tuple(pt), 2, (0, 200, 255), -1)  # yellow in BGR
+
+            # Draw inside vertices (red circles, larger)
+            inside_indices = np.where(inside_mask)[0]
+            for vi in inside_indices:
+                pt = hv_2d[vi]
+                if pt[0] < -100:
+                    continue
+                # Colour intensity proportional to penetration depth
+                depth = -sdf_np[vi]
+                intensity = min(1.0, depth / 0.05)
+                r_val = int(128 + 127 * intensity)
+                cv2.circle(canvas, tuple(pt), 3, (0, 0, r_val), -1)
+
+            # Legend
+            ly = 15
+            cv2.circle(canvas, (8, ly - 3), 4, (0, 0, 255), -1)
+            cv2.putText(canvas, f"Inside (SDF<0): {n_inside}", (18, ly),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 0, 255), 1, cv2.LINE_AA)
+            ly += 16
+            cv2.circle(canvas, (8, ly - 3), 3, (0, 200, 255), -1)
+            cv2.putText(canvas, f"Margin (0<SDF<{margin}): {n_margin}", (18, ly),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 200, 255), 1, cv2.LINE_AA)
+            ly += 16
+
+            # Show SDF stats for hands if available
+            if self._left_hand_vert_idx is not None:
+                lh = self._left_hand_vert_idx.cpu().numpy()
+                rh = self._right_hand_vert_idx.cpu().numpy()
+                lh_inside = inside_mask[lh].sum()
+                rh_inside = inside_mask[rh].sum()
+                cv2.putText(canvas, f"L-hand inside: {lh_inside}/{len(lh)}", (5, ly),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.3, (0, 255, 0), 1, cv2.LINE_AA)
+                ly += 14
+                cv2.putText(canvas, f"R-hand inside: {rh_inside}/{len(rh)}", (5, ly),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.3, (0, 200, 255), 1, cv2.LINE_AA)
+                ly += 14
+
+            cv2.putText(canvas, "SDF highlight", (5, ly),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
+
+        except Exception as e:
+            cv2.putText(canvas, f"SDF hl err: {e}", (10, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.3, (255, 255, 255), 1)
+
+        return canvas
 
     @staticmethod
     def _compute_parent_global_rotation(
@@ -1725,7 +2156,7 @@ class ContactOptimizer:
                     loss = loss + cfg.w_contact * l_contact
                     loss_log["con"] = l_contact.item()
 
-                # 3. Penetration loss
+                # 3. Penetration loss (body — use old vertex-based method)
                 if obj_verts is not None and cfg.w_penetration > 0:
                     l_pen = penetration_loss(
                         human_verts, obj_verts,
@@ -1734,6 +2165,23 @@ class ContactOptimizer:
                     )
                     loss = loss + cfg.w_penetration * l_pen
                     loss_log["pen"] = l_pen.item()
+
+                # 3b. Hand-specific penetration loss (SDF-based, main stage)
+                if (obj_verts is not None and cfg.w_hand_penetration > 0
+                        and self._left_hand_vert_idx is not None):
+                    human_verts_cam_hp = cam_to_opengl(human_verts)
+                    hand_in_obj = (human_verts_cam_hp - obj_trans) @ R_obj
+                    l_hpen_main = torch.tensor(0.0, device=cfg.device)
+                    l_hpen_main = l_hpen_main + sdf_penetration_loss(
+                        hand_in_obj[self._left_hand_vert_idx], self._sdf_grid,
+                        self._sdf_origin, self._sdf_scale,
+                    )
+                    l_hpen_main = l_hpen_main + sdf_penetration_loss(
+                        hand_in_obj[self._right_hand_vert_idx], self._sdf_grid,
+                        self._sdf_origin, self._sdf_scale,
+                    )
+                    loss = loss + cfg.w_hand_penetration * l_hpen_main
+                    loss_log["hPen"] = l_hpen_main.item()
 
                 # 4. Object pose regularization
                 if obj_trans is not None and cfg.w_obj_pose_reg > 0:
@@ -1891,6 +2339,8 @@ class ContactOptimizer:
                             out_params=out_params,
                             seq_i=seq_i,
                             frame_idx=frame_idx,
+                            obj_trans=obj_trans,
+                            R_obj=R_obj,
                         )
 
             # ============================================================
@@ -1955,6 +2405,8 @@ class ContactOptimizer:
                         dtype=torch.float32,
                     )
                     obj_verts_fix = cam_to_opengl(obj_verts_can @ R_obj_fix.T + obj_trans_fix)
+                    # Pre-compute camera-space obj_trans for SDF inverse transform
+                    obj_trans_fix_cam = obj_trans_fix  # already in camera space
 
                 for r_it in trange(cfg.hand_refine_iters,
                                    desc=f"  Refine {seq_i}/{self.num_frames}",
@@ -1983,21 +2435,29 @@ class ContactOptimizer:
                     r_loss = torch.tensor(0.0, device=cfg.device)
                     r_log = {}
 
-                    # R1. Contact attraction (same as main stage)
+                    # R1. SDF-based surface contact — attract contact verts
+                    # to SDF=0 (object surface) instead of Chamfer pull-through.
                     h_right = human_verts_r[self.human_contact_idx_right]
                     h_left = human_verts_r[self.human_contact_idx_left]
                     o_right = obj_verts_fix[self.object_contact_idx_right]
                     o_left = obj_verts_fix[self.object_contact_idx_left]
 
-                    l_con = contact_loss(
-                        human_verts_r[self.human_contact_idx_all],
-                        obj_verts_fix[self.object_contact_idx_all],
-                        threshold=cfg.refine_contact_threshold,
-                        human_right_pts=h_right,
-                        human_left_pts=h_left,
-                        object_right_pts=o_right,
-                        object_left_pts=o_left,
-                    )
+                    hand_verts_cam_con = cam_to_opengl(human_verts_r)
+                    l_con = torch.tensor(0.0, device=cfg.device)
+                    # Left-hand contact verts → canonical object space → SDF
+                    if self.human_contact_idx_left.shape[0] > 0:
+                        left_con_can = (hand_verts_cam_con[self.human_contact_idx_left] - obj_trans_fix_cam) @ R_obj_fix
+                        l_con = l_con + sdf_contact_loss(
+                            left_con_can, self._sdf_grid,
+                            self._sdf_origin, self._sdf_scale,
+                        )
+                    # Right-hand contact verts → canonical object space → SDF
+                    if self.human_contact_idx_right.shape[0] > 0:
+                        right_con_can = (hand_verts_cam_con[self.human_contact_idx_right] - obj_trans_fix_cam) @ R_obj_fix
+                        l_con = l_con + sdf_contact_loss(
+                            right_con_can, self._sdf_grid,
+                            self._sdf_origin, self._sdf_scale,
+                        )
                     r_loss = r_loss + cfg.w_refine_contact * l_con
                     r_log["rCon"] = l_con.item()
 
@@ -2016,15 +2476,18 @@ class ContactOptimizer:
                     r_loss = r_loss + cfg.w_refine_coverage * l_cov
                     r_log["rCov"] = l_cov.item()
 
-                    # R3. Hand penetration loss — prevent hands going inside object
+                    # R3. Hand penetration loss (SDF-based) — prevent hands going inside object
                     l_hpen = torch.tensor(0.0, device=cfg.device)
-                    left_hand_verts = human_verts_r[self._left_hand_vert_idx]
-                    right_hand_verts = human_verts_r[self._right_hand_vert_idx]
-                    l_hpen = l_hpen + hand_penetration_loss(
-                        left_hand_verts, obj_verts_fix, self.obj_faces,
+                    # Reuse hand_verts_cam_con from R1 (OpenGL world → camera space)
+                    left_hand_can = (hand_verts_cam_con[self._left_hand_vert_idx] - obj_trans_fix_cam) @ R_obj_fix
+                    right_hand_can = (hand_verts_cam_con[self._right_hand_vert_idx] - obj_trans_fix_cam) @ R_obj_fix
+                    l_hpen = l_hpen + sdf_penetration_loss(
+                        left_hand_can, self._sdf_grid,
+                        self._sdf_origin, self._sdf_scale,
                     )
-                    l_hpen = l_hpen + hand_penetration_loss(
-                        right_hand_verts, obj_verts_fix, self.obj_faces,
+                    l_hpen = l_hpen + sdf_penetration_loss(
+                        right_hand_can, self._sdf_grid,
+                        self._sdf_origin, self._sdf_scale,
                     )
                     r_loss = r_loss + cfg.w_refine_penetration * l_hpen
                     r_log["rPen"] = l_hpen.item()
@@ -2156,6 +2619,8 @@ class ContactOptimizer:
                                 out_params=out_params,
                                 seq_i=seq_i,
                                 frame_idx=frame_idx,
+                                obj_trans=obj_trans_fix,
+                                R_obj=R_obj_fix,
                             )
 
                 # Copy refined hand poses back

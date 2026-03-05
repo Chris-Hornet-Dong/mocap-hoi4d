@@ -76,7 +76,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--w-depth-human", type=float, default=1.0)
     ap.add_argument("--w-depth-object", type=float, default=1.0)
     ap.add_argument("--w-contact", type=float, default=50.0)
-    ap.add_argument("--w-penetration", type=float, default=1.0)
+    ap.add_argument("--w-penetration", type=float, default=10.0)
+    ap.add_argument("--w-hand-penetration", type=float, default=20.0,
+                    help="Weight for hand-specific penetration loss in main stage")
     ap.add_argument("--w-smpl-pose-reg", type=float, default=0.01)
     ap.add_argument("--w-hand-pose-reg", type=float, default=0.001,
                     help="Regularization weight for hand pose parameters")
@@ -92,8 +94,16 @@ def parse_args() -> argparse.Namespace:
 
     ap.add_argument("--contact-threshold", type=float, default=0.005,
                     help="Contact distance threshold in meters")
-    ap.add_argument("--penetration-samples", type=int, default=4000)
+    ap.add_argument("--penetration-samples", type=int, default=5000)
     ap.add_argument("--max-depth-points", type=int, default=3000)
+    ap.add_argument("--max-obj-vertices", type=int, default=5000,
+                    help="Simplify object mesh if it exceeds this vertex count (0 to disable)")
+
+    # SDF penetration
+    ap.add_argument("--sdf-resolution", type=int, default=128,
+                    help="Resolution of the SDF grid (N³ voxels)")
+    ap.add_argument("--sdf-padding", type=float, default=0.1,
+                    help="Padding around object bounding box for SDF grid (metres)")
 
     # Hand refinement stage
     ap.add_argument("--hand-refine-iters", type=int, default=200,
@@ -104,14 +114,14 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--w-refine-contact", type=float, default=50.0)
     ap.add_argument("--w-refine-coverage", type=float, default=30.0,
                     help="Weight for contact coverage maximisation in refinement")
-    ap.add_argument("--w-refine-penetration", type=float, default=10.0,
+    ap.add_argument("--w-refine-penetration", type=float, default=30.0,
                     help="Weight for hand penetration loss in refinement")
     ap.add_argument("--w-refine-pca", type=float, default=0.5)
     ap.add_argument("--w-refine-wrist-reg", type=float, default=1.0,
                     help="Regularization weight for wrist joints in refinement")
-    ap.add_argument("--w-refine-non-contact-repulsion", type=float, default=20.0,
+    ap.add_argument("--w-refine-non-contact-repulsion", type=float, default=40.0,
                     help="Weight for non-contact repulsion loss in refinement")
-    ap.add_argument("--refine-non-contact-threshold", type=float, default=0.02,
+    ap.add_argument("--refine-non-contact-threshold", type=float, default=0.025,
                     help="Distance threshold for non-contact repulsion (metres)")
     ap.add_argument("--refine-contact-threshold", type=float, default=0.005)
     ap.add_argument("--refine-pca-comps", type=int, default=45,
@@ -187,6 +197,7 @@ def main() -> None:
         w_depth_object=args.w_depth_object,
         w_contact=args.w_contact,
         w_penetration=args.w_penetration,
+        w_hand_penetration=args.w_hand_penetration,
         w_smpl_pose_reg=args.w_smpl_pose_reg,
         w_hand_pose_reg=args.w_hand_pose_reg,
         w_hand_pca_prior=args.w_hand_pca_prior,
@@ -198,6 +209,9 @@ def main() -> None:
         contact_threshold=args.contact_threshold,
         penetration_samples=args.penetration_samples,
         max_depth_points=args.max_depth_points,
+        max_obj_vertices=args.max_obj_vertices,
+        sdf_resolution=args.sdf_resolution,
+        sdf_padding=args.sdf_padding,
         hand_refine_iters=args.hand_refine_iters,
         lr_hand_refine=args.lr_hand_refine,
         lr_wrist_refine=args.lr_wrist_refine,
@@ -237,7 +251,8 @@ def main() -> None:
     print(f"  Device: {cfg.device}")
     print(f"  Iterations: {cfg.num_iters}")
     print(f"  Weights: depth_h={cfg.w_depth_human}, depth_o={cfg.w_depth_object}, "
-          f"contact={cfg.w_contact}, penetration={cfg.w_penetration}")
+          f"contact={cfg.w_contact}, penetration={cfg.w_penetration}, "
+          f"hand_pen={cfg.w_hand_penetration}")
     print(f"  Hand pose opt: {cfg.optimize_hand_pose}, "
           f"hand_reg={cfg.w_hand_pose_reg}, hand_pca={cfg.w_hand_pca_prior} "
           f"({cfg.hand_pca_comps} comps), contact_thresh={cfg.contact_threshold}")
