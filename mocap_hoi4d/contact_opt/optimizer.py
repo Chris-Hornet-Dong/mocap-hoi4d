@@ -79,6 +79,7 @@ class ContactOptConfig:
     lr_obj_rot: float = 1e-3
 
     optimize_hand_pose: bool = True
+    freeze_global_and_lower: bool = False  # freeze global_orient, transl, and lower-body joints
 
     w_depth_human: float = 1.0
     w_depth_object: float = 1.0
@@ -92,9 +93,30 @@ class ContactOptConfig:
     w_hand_pca_prior: float = 5.0
     hand_pca_comps: int = 12
     w_obj_pose_reg: float = 0.01
+    w_obj_pose_reg_frame0: float = 5.0    # stronger reg for first frame to stay close to input
     w_temporal_smpl: float = 0.5
+    w_temporal_smpl_orient: float = 0.5   # temporal smoothness for global_orient
+    w_temporal_smpl_pose: float = 0.5     # temporal smoothness for body_pose
+    w_temporal_hand: float = 0.3          # temporal smoothness for hand_pose
     w_temporal_obj: float = 0.5
     w_temporal_obj_rot: float = 0.5
+
+    # MANO damping for non-first frames
+    mano_nonframe0_scale: float = 0.3     # scale MANO weights by this for frame > 0
+    mano_jitter_threshold: float = 3.0    # L2 change threshold to detect jitter
+    mano_jitter_scale: float = 0.05       # further scale when jitter detected
+
+    # Hand pose frame-0 prior: pull non-first-frame hand pose toward frame-0
+    w_hand_frame0_prior: float = 1.0
+
+    # Lock contact region from frame-0: record contact positions after first
+    # frame and enforce them on all subsequent frames (replaces contact + temporal contact).
+    lock_contact_from_frame0: bool = False
+    lock_contact_threshold: float = 0.02  # distance (m) to decide "actually in contact"
+    w_lock_contact: float = 100.0         # weight for locked contact positions
+
+    # Contact temporal consistency
+    w_temporal_contact: float = 5.0       # pull contact verts toward prev-frame positions
 
     contact_threshold: float = 0.005
     penetration_samples: int = 5000
@@ -136,6 +158,7 @@ class ContactOptConfig:
     render_preview: bool = True
     preview_fps: int = 30
     debug_first_frame: bool = False
+    debug_num_frames: int = 1           # how many frames to export debug iterations for (starting from 0)
     debug_iter_interval: int = 5
 
 
@@ -887,6 +910,73 @@ class ContactOptimizer:
             )
 
     # ------------------------------------------------------------------
+    # Loss curve plotting
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _plot_loss_curves(
+        loss_history: list[dict[str, float]],
+        save_path: Path,
+        title: str = "Loss Curves",
+    ) -> None:
+        """Plot per-iteration loss curves and save to *save_path*.
+
+        Each key in the loss dicts becomes a separate subplot so that
+        differently-scaled losses don't squash each other.
+        """
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        if not loss_history:
+            return
+
+        # Collect all keys across iterations (order of first appearance)
+        seen = {}
+        for d in loss_history:
+            for k in d:
+                if k not in seen:
+                    seen[k] = True
+        keys = list(seen.keys())
+        # Put "tot" last
+        if "tot" in keys:
+            keys.remove("tot")
+            keys.append("tot")
+
+        n = len(keys)
+        if n == 0:
+            return
+
+        cols = min(4, n)
+        rows = (n + cols - 1) // cols
+        fig, axes = plt.subplots(rows, cols, figsize=(5 * cols, 3 * rows),
+                                  squeeze=False)
+        fig.suptitle(title, fontsize=14)
+
+        iters = list(range(len(loss_history)))
+        for idx, key in enumerate(keys):
+            r, c = divmod(idx, cols)
+            ax = axes[r][c]
+            vals = [d.get(key, float("nan")) for d in loss_history]
+            ax.plot(iters, vals, linewidth=0.8)
+            ax.set_title(key, fontsize=10)
+            ax.set_xlabel("iter", fontsize=8)
+            ax.set_ylabel("loss", fontsize=8)
+            ax.tick_params(labelsize=7)
+            ax.grid(True, alpha=0.3)
+
+        # Hide unused subplots
+        for idx in range(n, rows * cols):
+            r, c = divmod(idx, cols)
+            axes[r][c].set_visible(False)
+
+        fig.tight_layout(rect=[0, 0, 1, 0.96])
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(str(save_path), dpi=150)
+        plt.close(fig)
+        print(f"[debug] Saved loss curves: {save_path}")
+
+    # ------------------------------------------------------------------
     # Debug / preview rendering
     # ------------------------------------------------------------------
 
@@ -1207,6 +1297,148 @@ class ContactOptimizer:
             cv2.putText(fallback, f"pyrender error: {e}", (10, h // 2),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
             return fallback
+
+    def _render_locked_contact_debug(
+        self,
+        human_verts_opengl: np.ndarray,
+        obj_verts_opengl: np.ndarray,
+        frame0_lock_left: dict | None,
+        frame0_lock_right: dict | None,
+        K: np.ndarray,
+        h: int,
+        w: int,
+        debug_dir: Path,
+    ) -> None:
+        """Render locked contact area visualisation after frame-0 optimisation.
+
+        Produces a single debug image with 4 panels arranged in a 2×2 grid:
+          top-left:     human mesh with LEFT-hand contact (blue)
+          top-right:    human mesh with RIGHT-hand contact (red)
+          bottom-left:  object mesh with LEFT-hand contact (blue)
+          bottom-right: object mesh with RIGHT-hand contact (red)
+        Contact vertices are shown in a saturated colour; the rest of the mesh
+        uses a neutral base colour.
+        """
+        try:
+            import pyrender
+            import trimesh as _trimesh
+
+            focal = 0.5 * (K[0, 0] + K[1, 1])
+            cx, cy = K[0, 2], K[1, 2]
+
+            human_faces_np = np.asarray(self.smpl_model.faces, dtype=np.int32)
+            obj_faces_np = np.asarray(
+                self.obj_canonical_mesh.faces, dtype=np.int32,
+            )
+
+            # Colours: left-hand = blue, right-hand = red.
+            # Base colour for human / object (neutral grey).
+            human_base = np.array([0.75, 0.68, 0.62])   # warm grey
+            obj_base = np.array([0.82, 0.72, 0.55])      # warm tan
+            left_color = np.array([0.15, 0.35, 1.0])     # blue
+            right_color = np.array([1.0, 0.2, 0.15])     # red
+
+            def _make_vertex_colors(n_verts, base_rgb, highlight_idx, highlight_rgb):
+                """Return (n_verts, 4) RGBA float array with highlighted verts."""
+                colors = np.tile(
+                    np.append(base_rgb, 1.0), (n_verts, 1),
+                ).astype(np.float64)
+                if highlight_idx is not None and len(highlight_idx) > 0:
+                    colors[highlight_idx, :3] = highlight_rgb
+                return colors
+
+            def _render_panel(verts, faces, vertex_colors):
+                """Render a single mesh panel via pyrender, return (h, w, 3) BGR."""
+                tm = _trimesh.Trimesh(
+                    verts.copy(), faces.copy(), process=False,
+                    vertex_colors=(vertex_colors * 255).astype(np.uint8),
+                )
+                mesh = pyrender.Mesh.from_trimesh(tm)
+                scene = pyrender.Scene(
+                    bg_color=[0.12, 0.12, 0.12, 1.0],
+                    ambient_light=(0.3, 0.3, 0.3),
+                )
+                scene.add(mesh)
+                camera = pyrender.IntrinsicsCamera(
+                    fx=focal, fy=focal, cx=cx, cy=cy, zfar=1e12,
+                )
+                scene.add(camera, pose=np.eye(4))
+                try:
+                    import importlib.util as _ilu
+                    _rpath = (Path(__file__).resolve().parent.parent
+                              / "tools" / "renderer.py")
+                    _spec = _ilu.spec_from_file_location(
+                        "_renderer_mod", str(_rpath))
+                    _mod = _ilu.module_from_spec(_spec)
+                    _spec.loader.exec_module(_mod)
+                    for node in _mod.create_raymond_lights():
+                        scene.add_node(node)
+                except Exception:
+                    light = pyrender.DirectionalLight(
+                        color=np.ones(3), intensity=2.0)
+                    scene.add(light, pose=np.eye(4))
+                renderer = pyrender.OffscreenRenderer(
+                    viewport_width=w, viewport_height=h,
+                )
+                color, _ = renderer.render(
+                    scene, flags=pyrender.RenderFlags.RGBA)
+                renderer.delete()
+                return cv2.cvtColor(color[:, :, :3], cv2.COLOR_RGB2BGR)
+
+            n_hv = human_verts_opengl.shape[0]
+            n_ov = obj_verts_opengl.shape[0]
+
+            # Extract contact indices
+            h_left_idx = (frame0_lock_left["human_idx"].cpu().numpy()
+                          if frame0_lock_left is not None else None)
+            h_right_idx = (frame0_lock_right["human_idx"].cpu().numpy()
+                           if frame0_lock_right is not None else None)
+            o_left_idx = (frame0_lock_left["obj_idx"].cpu().numpy()
+                          if frame0_lock_left is not None else None)
+            o_right_idx = (frame0_lock_right["obj_idx"].cpu().numpy()
+                           if frame0_lock_right is not None else None)
+
+            # 4 panels
+            panel_hl = _render_panel(
+                human_verts_opengl, human_faces_np,
+                _make_vertex_colors(n_hv, human_base, h_left_idx, left_color),
+            )
+            panel_hr = _render_panel(
+                human_verts_opengl, human_faces_np,
+                _make_vertex_colors(n_hv, human_base, h_right_idx, right_color),
+            )
+            panel_ol = _render_panel(
+                obj_verts_opengl, obj_faces_np,
+                _make_vertex_colors(n_ov, obj_base, o_left_idx, left_color),
+            )
+            panel_or = _render_panel(
+                obj_verts_opengl, obj_faces_np,
+                _make_vertex_colors(n_ov, obj_base, o_right_idx, right_color),
+            )
+
+            # Add labels
+            def _put_label(img, text):
+                cv2.putText(img, text, (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                            (255, 255, 255), 2, cv2.LINE_AA)
+                return img
+
+            _put_label(panel_hl, "Human - Left contact (blue)")
+            _put_label(panel_hr, "Human - Right contact (red)")
+            _put_label(panel_ol, "Object - Left contact (blue)")
+            _put_label(panel_or, "Object - Right contact (red)")
+
+            top_row = np.concatenate([panel_hl, panel_hr], axis=1)
+            bot_row = np.concatenate([panel_ol, panel_or], axis=1)
+            combined = np.concatenate([top_row, bot_row], axis=0)
+
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            out_path = debug_dir / "frame0_locked_contact.png"
+            cv2.imwrite(str(out_path), combined)
+            print(f"[debug] Saved locked contact visualisation: {out_path}")
+
+        except Exception as e:
+            print(f"[debug] Failed to render locked contact visualisation: {e}")
 
     def _render_mano_replaced_column(
         self,
@@ -1973,62 +2205,111 @@ class ContactOptimizer:
             obj_trans_list.append(t.copy())
 
         prev_smpl_transl = None
+        prev_smpl_orient = None
+        prev_smpl_pose = None
+        prev_left_hand = None
+        prev_right_hand = None
         prev_obj_trans = None
         prev_obj_aa = None
+        prev_contact_left_can = None   # (N, 3) contact verts in object canonical space
+        prev_contact_right_can = None
+        frame0_left_hand = None   # first-frame hand pose for frame-0 prior
+        frame0_right_hand = None
+        # Locked-contact data from frame 0: paired vertex indices + relative
+        # displacement vectors in OpenGL (global) space.
+        # Each is a dict with keys: human_idx (LongTensor), obj_idx (LongTensor),
+        #                           rel_disp (FloatTensor, N×3)
+        frame0_lock_left = None
+        frame0_lock_right = None
 
         for seq_i in range(self.num_frames):
             frame_idx = int(self.frame_indices[seq_i])
 
-            # SMPL parameters for this frame — make differentiable
+            # SMPL parameters for this frame — always initialise from input.
+            _freeze = cfg.freeze_global_and_lower
             smpl_transl = torch.tensor(
                 out_params["transl"][seq_i:seq_i+1], device=cfg.device,
-                dtype=torch.float32, requires_grad=True,
+                dtype=torch.float32, requires_grad=(not _freeze),
             )
             smpl_orient = torch.tensor(
                 out_params["global_orient"][seq_i:seq_i+1], device=cfg.device,
-                dtype=torch.float32, requires_grad=True,
+                dtype=torch.float32, requires_grad=(not _freeze),
             )
             smpl_pose = torch.tensor(
                 out_params["body_pose"][seq_i:seq_i+1], device=cfg.device,
                 dtype=torch.float32, requires_grad=True,
             )
 
-            # Hand pose parameters (SMPL-X only)
+            # Lower-body joint indices in body_pose (each joint = 3 values).
+            # body_pose joints 1..21: 0=L_Hip,1=R_Hip,3=L_Knee,4=R_Knee,
+            #   6=L_Ankle,7=R_Ankle,9=L_Foot,10=R_Foot  (0-indexed in body_pose)
+            _lower_body_joints = [0, 1, 3, 4, 6, 7, 9, 10]
+            _lower_body_mask = torch.ones(63, device=cfg.device, dtype=torch.float32)
+            if _freeze:
+                for j in _lower_body_joints:
+                    _lower_body_mask[j*3:(j+1)*3] = 0.0
+
+            # Hand pose parameters (SMPL-X only) — use previous frame's
+            # optimised result when available, otherwise use input.
             left_hand_pose = None
             right_hand_pose = None
             if cfg.optimize_hand_pose and cfg.smpl_model_type == "smplx":
-                left_hand_pose = torch.tensor(
-                    out_params["left_hand_pose"][seq_i:seq_i+1],
-                    device=cfg.device, dtype=torch.float32,
-                    requires_grad=True,
-                )
-                right_hand_pose = torch.tensor(
-                    out_params["right_hand_pose"][seq_i:seq_i+1],
-                    device=cfg.device, dtype=torch.float32,
-                    requires_grad=True,
-                )
+                if seq_i > 0 and prev_left_hand is not None:
+                    left_hand_pose = prev_left_hand.clone().detach().requires_grad_(True)
+                else:
+                    left_hand_pose = torch.tensor(
+                        out_params["left_hand_pose"][seq_i:seq_i+1],
+                        device=cfg.device, dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                if seq_i > 0 and prev_right_hand is not None:
+                    right_hand_pose = prev_right_hand.clone().detach().requires_grad_(True)
+                else:
+                    right_hand_pose = torch.tensor(
+                        out_params["right_hand_pose"][seq_i:seq_i+1],
+                        device=cfg.device, dtype=torch.float32,
+                        requires_grad=True,
+                    )
 
-            # Object parameters
+            # Object parameters — first frame from input, subsequent frames
+            # from previous frame's optimised result.  The input pose is kept
+            # as a reference target for the regularisation loss (obj_pose_reg).
             obj_map_idx = self.obj_frame_id_to_idx.get(frame_idx)
             if obj_map_idx is not None:
-                obj_trans = torch.tensor(
+                if seq_i > 0 and prev_obj_trans is not None:
+                    obj_trans = prev_obj_trans.clone().detach().requires_grad_(True)
+                    obj_aa = prev_obj_aa.clone().detach().requires_grad_(True)
+                else:
+                    obj_trans = torch.tensor(
+                        obj_trans_list[obj_map_idx], device=cfg.device,
+                        dtype=torch.float32, requires_grad=True,
+                    )
+                    obj_aa = torch.tensor(
+                        obj_aa_list[obj_map_idx], device=cfg.device,
+                        dtype=torch.float32, requires_grad=True,
+                    )
+                # Input pose as reference for regularisation (always from input).
+                obj_trans_input_ref = torch.tensor(
                     obj_trans_list[obj_map_idx], device=cfg.device,
-                    dtype=torch.float32, requires_grad=True,
+                    dtype=torch.float32,
                 )
-                obj_aa = torch.tensor(
+                obj_aa_input_ref = torch.tensor(
                     obj_aa_list[obj_map_idx], device=cfg.device,
-                    dtype=torch.float32, requires_grad=True,
+                    dtype=torch.float32,
                 )
             else:
                 obj_trans = None
                 obj_aa = None
+                obj_trans_input_ref = None
+                obj_aa_input_ref = None
 
             # Optimizer
             opt_params = [
-                {"params": smpl_transl, "lr": cfg.lr_smpl_transl},
-                {"params": smpl_orient, "lr": cfg.lr_smpl_orient},
                 {"params": smpl_pose, "lr": cfg.lr_smpl_pose},
             ]
+            if not _freeze:
+                opt_params.append({"params": smpl_transl, "lr": cfg.lr_smpl_transl})
+                opt_params.append({"params": smpl_orient, "lr": cfg.lr_smpl_orient})
             if left_hand_pose is not None:
                 opt_params.append({"params": left_hand_pose, "lr": cfg.lr_hand_pose})
             if right_hand_pose is not None:
@@ -2049,21 +2330,22 @@ class ContactOptimizer:
 
             # Load frame image for debug
             frame_bgr = None
-            if cfg.debug_first_frame and seq_i == 0 and self._frames_dir is not None:
+            _do_debug = cfg.debug_first_frame and seq_i < cfg.debug_num_frames
+            if _do_debug and self._frames_dir is not None:
                 frame_path = _find_frame_image(self._frames_dir, frame_idx)
                 if frame_path is not None:
                     frame_bgr = cv2.imread(str(frame_path))
 
             desc = f"Frame {seq_i}/{self.num_frames}"
 
-            # Debug dir
+            # Debug dir — per-frame subdirectories when debugging multiple frames
             debug_dir = None
-            if cfg.debug_first_frame and seq_i == 0:
-                debug_dir = output_dir / "debug_iterations"
+            if _do_debug:
+                debug_dir = output_dir / f"debug_iterations_frame{seq_i}"
                 # Remove old debug images
                 for p in sorted(debug_dir.glob("iter_*.png")) if debug_dir.exists() else []:
                     p.unlink()
-                refine_debug_dir = output_dir / "debug_refine_iterations"
+                refine_debug_dir = output_dir / f"debug_refine_iterations_frame{seq_i}"
                 for p in sorted(refine_debug_dir.glob("iter_*.png")) if refine_debug_dir.exists() else []:
                     p.unlink()
 
@@ -2074,13 +2356,18 @@ class ContactOptimizer:
             left_hand_init = left_hand_pose.detach().clone() if left_hand_pose is not None else None
             right_hand_init = right_hand_pose.detach().clone() if right_hand_pose is not None else None
 
-            # Initial object params for regularization
-            if obj_trans is not None:
-                obj_trans_init = obj_trans.detach().clone()
-                obj_aa_init = obj_aa.detach().clone()
+            # Reference object params for regularization — always use the
+            # *input* pose so that the optimised result is pulled toward it,
+            # even when the optimisation is initialised from the previous frame.
+            if obj_trans_input_ref is not None:
+                obj_trans_init = obj_trans_input_ref.detach().clone()
+                obj_aa_init = obj_aa_input_ref.detach().clone()
 
             # Construct human faces for penetration
             human_faces = self.smpl_faces
+
+            # Collect loss history for curve plotting (only when debugging)
+            _main_loss_history: list[dict[str, float]] = [] if _do_debug else []
 
             for it in trange(cfg.num_iters, desc=desc, leave=False):
                 optimizer.zero_grad()
@@ -2148,7 +2435,9 @@ class ContactOptimizer:
                     loss_log["dO"] = d_obj.item()
 
                 # 2. Contact loss (per-hand)
-                if obj_verts is not None and cfg.w_contact > 0:
+                # Skipped for non-first frames when lock_contact_from_frame0 is on.
+                _skip_contact = (cfg.lock_contact_from_frame0 and seq_i > 0)
+                if obj_verts is not None and cfg.w_contact > 0 and not _skip_contact:
                     h_all = human_verts[self.human_contact_idx_all]
                     o_all = obj_verts[self.object_contact_idx_all]
                     h_right = human_verts[self.human_contact_idx_right]
@@ -2194,13 +2483,14 @@ class ContactOptimizer:
                     loss = loss + cfg.w_hand_penetration * l_hpen_main
                     loss_log["hPen"] = l_hpen_main.item()
 
-                # 4. Object pose regularization
+                # 4. Object pose regularization (stronger on first frame)
                 if obj_trans is not None and cfg.w_obj_pose_reg > 0:
+                    _w_oreg = cfg.w_obj_pose_reg_frame0 if seq_i == 0 else cfg.w_obj_pose_reg
                     l_obj_reg = (
                         (obj_trans - obj_trans_init).pow(2).sum()
                         + (obj_aa - obj_aa_init).pow(2).sum()
                     )
-                    loss = loss + cfg.w_obj_pose_reg * l_obj_reg
+                    loss = loss + _w_oreg * l_obj_reg
                     loss_log["oReg"] = l_obj_reg.item()
 
                 # 5. Object temporal smoothness (translation + rotation)
@@ -2275,8 +2565,10 @@ class ContactOptimizer:
                         loss_log["hKP"] = l_kp.item()
 
                 # 6e. MANO hand pose prior from HaMeR — pull towards predicted 3D pose
-                if cfg.w_mano_hand_prior > 0 and self._mano_hand_pose_left is not None:
+                # For non-first frames, skip MANO prior entirely (too noisy).
+                if cfg.w_mano_hand_prior > 0 and self._mano_hand_pose_left is not None and seq_i == 0:
                     l_mano = torch.tensor(0.0, device=cfg.device)
+
                     if left_hand_pose is not None and frame_idx in self._mano_hand_pose_left:
                         mano_target_l = self._mano_hand_pose_left[frame_idx]
                         l_mano = l_mano + (left_hand_pose.reshape(-1) - mano_target_l).pow(2).sum()
@@ -2294,24 +2586,24 @@ class ContactOptimizer:
                 # Following Mano2SmplX: apply Rx180 to MANO global_orient,
                 # then wrist_local_target = inv(elbow_global) @ Rx180 @ mano_go.
                 # Compare with actual wrist local rotation from body_pose.
-                if cfg.w_mano_wrist_prior > 0 and self._mano_global_orient_left is not None:
+                # Only applied on first frame (non-first frames skip MANO entirely).
+                if cfg.w_mano_wrist_prior > 0 and self._mano_global_orient_left is not None and seq_i == 0:
                     l_mwrist = torch.tensor(0.0, device=cfg.device)
+
                     smpl_parents = self.smpl_model.parents
                     Rx180 = torch.tensor(
                         [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
                         device=cfg.device, dtype=torch.float32,
                     )
                     if frame_idx in self._mano_global_orient_left:
-                        # Compute target wrist local rotation
                         R_mano_l = axis_angle_to_rotmat_torch(
                             self._mano_global_orient_left[frame_idx])
                         R_mano_l = Rx180 @ R_mano_l
                         R_elbow_l = self._compute_parent_global_rotation(
                             smpl_orient[0], smpl_pose[0], smpl_parents, side="left")
                         R_target_local_l = R_elbow_l.T @ R_mano_l
-                        # Actual wrist local rotation from body_pose
                         R_wrist_local_l = axis_angle_to_rotmat_torch(
-                            smpl_pose[0, 57:60])  # joint 20 = left wrist
+                            smpl_pose[0, 57:60])
                         l_mwrist = l_mwrist + (R_wrist_local_l - R_target_local_l).pow(2).sum()
                     if (self._mano_global_orient_right is not None
                             and frame_idx in self._mano_global_orient_right):
@@ -2322,19 +2614,105 @@ class ContactOptimizer:
                             smpl_orient[0], smpl_pose[0], smpl_parents, side="right")
                         R_target_local_r = R_elbow_r.T @ R_mano_r
                         R_wrist_local_r = axis_angle_to_rotmat_torch(
-                            smpl_pose[0, 60:63])  # joint 21 = right wrist
+                            smpl_pose[0, 60:63])
                         l_mwrist = l_mwrist + (R_wrist_local_r - R_target_local_r).pow(2).sum()
                     if l_mwrist.item() > 0:
                         loss = loss + cfg.w_mano_wrist_prior * l_mwrist
                         loss_log["hWrst"] = l_mwrist.item()
+                # 7. Temporal smoothness — translation
                 if prev_smpl_transl is not None and cfg.w_temporal_smpl > 0:
                     l_smpl_tmp = (smpl_transl - prev_smpl_transl).pow(2).sum()
                     loss = loss + cfg.w_temporal_smpl * l_smpl_tmp
                     loss_log["sTmp"] = l_smpl_tmp.item()
 
+                # 7a. Temporal smoothness — global orient
+                if prev_smpl_orient is not None and cfg.w_temporal_smpl_orient > 0:
+                    l_orient_tmp = (smpl_orient - prev_smpl_orient).pow(2).sum()
+                    loss = loss + cfg.w_temporal_smpl_orient * l_orient_tmp
+                    loss_log["soTmp"] = l_orient_tmp.item()
+
+                # 7b. Temporal smoothness — body pose
+                if prev_smpl_pose is not None and cfg.w_temporal_smpl_pose > 0:
+                    l_pose_tmp = (smpl_pose - prev_smpl_pose).pow(2).sum()
+                    loss = loss + cfg.w_temporal_smpl_pose * l_pose_tmp
+                    loss_log["spTmp"] = l_pose_tmp.item()
+
+                # 7c. Temporal smoothness — hand pose
+                if cfg.w_temporal_hand > 0:
+                    if left_hand_pose is not None and prev_left_hand is not None:
+                        l_lh_tmp = (left_hand_pose - prev_left_hand).pow(2).sum()
+                        loss = loss + cfg.w_temporal_hand * l_lh_tmp
+                        loss_log["lhTmp"] = l_lh_tmp.item()
+                    if right_hand_pose is not None and prev_right_hand is not None:
+                        l_rh_tmp = (right_hand_pose - prev_right_hand).pow(2).sum()
+                        loss = loss + cfg.w_temporal_hand * l_rh_tmp
+                        loss_log["rhTmp"] = l_rh_tmp.item()
+
+                # 7c-2. Hand pose frame-0 prior (non-first frames only)
+                if cfg.w_hand_frame0_prior > 0 and seq_i > 0:
+                    if left_hand_pose is not None and frame0_left_hand is not None:
+                        l_lh_f0 = (left_hand_pose - frame0_left_hand).pow(2).sum()
+                        loss = loss + cfg.w_hand_frame0_prior * l_lh_f0
+                        loss_log["lhF0"] = l_lh_f0.item()
+                    if right_hand_pose is not None and frame0_right_hand is not None:
+                        l_rh_f0 = (right_hand_pose - frame0_right_hand).pow(2).sum()
+                        loss = loss + cfg.w_hand_frame0_prior * l_rh_f0
+                        loss_log["rhF0"] = l_rh_f0.item()
+
+                # 7d-0. Locked contact from frame-0: maintain paired
+                #       human–object vertex relative displacement in global
+                #       (OpenGL) space as recorded after frame-0 optimisation.
+                if (cfg.lock_contact_from_frame0 and cfg.w_lock_contact > 0
+                        and seq_i > 0 and obj_verts is not None):
+                    if frame0_lock_left is not None:
+                        h_lc = human_verts[frame0_lock_left["human_idx"]]
+                        o_lc = obj_verts[frame0_lock_left["obj_idx"]]
+                        cur_disp = h_lc - o_lc
+                        # l_lc_l = (cur_disp - frame0_lock_left["rel_disp"]).pow(2).sum(dim=-1).mean()
+                        l_lc_l = (cur_disp - frame0_lock_left["rel_disp"]).abs().sum(dim=-1).mean()
+                        loss = loss + cfg.w_lock_contact * l_lc_l
+                        loss_log["lcL"] = l_lc_l.item()
+                    if frame0_lock_right is not None:
+                        h_rc = human_verts[frame0_lock_right["human_idx"]]
+                        o_rc = obj_verts[frame0_lock_right["obj_idx"]]
+                        cur_disp = h_rc - o_rc
+                        # l_lc_r = (cur_disp - frame0_lock_right["rel_disp"]).pow(2).sum(dim=-1).mean()
+                        l_lc_r = (cur_disp - frame0_lock_right["rel_disp"]).abs().sum(dim=-1).mean()
+                        loss = loss + cfg.w_lock_contact * l_lc_r
+                        loss_log["lcR"] = l_lc_r.item()
+
+                # 7d. Contact temporal consistency — keep contact verts at the
+                #     same *relative* position on the object surface across frames.
+                #     Compare in object canonical space so global motion is factored out.
+                #     Skipped for non-first frames when lock_contact_from_frame0 is on.
+                if (cfg.w_temporal_contact > 0 and obj_trans is not None
+                        and not _skip_contact):
+                    human_verts_cam_tc = cam_to_opengl(human_verts)
+                    if (prev_contact_left_can is not None
+                            and self.human_contact_idx_left.shape[0] > 0):
+                        left_con_cam = human_verts_cam_tc[self.human_contact_idx_left]
+                        left_con_can = (left_con_cam - obj_trans) @ R_obj  # to canonical
+                        l_con_tmp_l = (left_con_can - prev_contact_left_can).pow(2).sum(dim=-1).mean()
+                        loss = loss + cfg.w_temporal_contact * l_con_tmp_l
+                        loss_log["cTmpL"] = l_con_tmp_l.item()
+                    if (prev_contact_right_can is not None
+                            and self.human_contact_idx_right.shape[0] > 0):
+                        right_con_cam = human_verts_cam_tc[self.human_contact_idx_right]
+                        right_con_can = (right_con_cam - obj_trans) @ R_obj
+                        l_con_tmp_r = (right_con_can - prev_contact_right_can).pow(2).sum(dim=-1).mean()
+                        loss = loss + cfg.w_temporal_contact * l_con_tmp_r
+                        loss_log["cTmpR"] = l_con_tmp_r.item()
+
                 loss_log["tot"] = loss.item()
 
+                # Record for loss curve plotting
+                if _do_debug:
+                    _main_loss_history.append(dict(loss_log))
+
                 loss.backward()
+                # Zero out gradients for frozen lower-body joints
+                if _freeze and smpl_pose.grad is not None:
+                    smpl_pose.grad[0] *= _lower_body_mask
                 optimizer.step()
 
                 # Debug image
@@ -2360,6 +2738,19 @@ class ContactOptimizer:
                             obj_trans=obj_trans,
                             R_obj=R_obj,
                         )
+
+            # Print final loss breakdown for this frame
+            if loss_log:
+                parts = " ".join(f"{k}={v:.4f}" for k, v in sorted(loss_log.items()))
+                print(f"[frame {seq_i}] final loss: {parts}")
+
+            # Plot loss curves for main stage
+            if _do_debug and _main_loss_history:
+                self._plot_loss_curves(
+                    _main_loss_history,
+                    output_dir / f"loss_curves_main_frame{seq_i}.png",
+                    title=f"Main Stage Loss — Frame {seq_i}",
+                )
 
             # ============================================================
             # Hand refinement stage: maximise contact area, prevent penetration
@@ -2426,6 +2817,8 @@ class ContactOptimizer:
                     # Pre-compute camera-space obj_trans for SDF inverse transform
                     obj_trans_fix_cam = obj_trans_fix  # already in camera space
 
+                _refine_loss_history: list[dict[str, float]] = [] if _do_debug else []
+
                 for r_it in trange(cfg.hand_refine_iters,
                                    desc=f"  Refine {seq_i}/{self.num_frames}",
                                    leave=False):
@@ -2462,35 +2855,49 @@ class ContactOptimizer:
 
                     hand_verts_cam_con = cam_to_opengl(human_verts_r)
                     l_con = torch.tensor(0.0, device=cfg.device)
-                    # Left-hand contact verts → canonical object space → SDF
-                    if self.human_contact_idx_left.shape[0] > 0:
-                        left_con_can = (hand_verts_cam_con[self.human_contact_idx_left] - obj_trans_fix_cam) @ R_obj_fix
-                        l_con = l_con + sdf_contact_loss(
-                            left_con_can, self._sdf_grid,
-                            self._sdf_origin, self._sdf_scale,
-                        )
-                    # Right-hand contact verts → canonical object space → SDF
-                    if self.human_contact_idx_right.shape[0] > 0:
-                        right_con_can = (hand_verts_cam_con[self.human_contact_idx_right] - obj_trans_fix_cam) @ R_obj_fix
-                        l_con = l_con + sdf_contact_loss(
-                            right_con_can, self._sdf_grid,
-                            self._sdf_origin, self._sdf_scale,
-                        )
+
+                    if cfg.lock_contact_from_frame0 and seq_i > 0:
+                        # Use locked contact positions from frame 0
+                        if (frame0_contact_left_can is not None
+                                and self.human_contact_idx_left.shape[0] > 0):
+                            lc_can = (hand_verts_cam_con[self.human_contact_idx_left] - obj_trans_fix_cam) @ R_obj_fix
+                            l_con = l_con + (lc_can - frame0_contact_left_can).pow(2).sum(dim=-1).mean()
+                        if (frame0_contact_right_can is not None
+                                and self.human_contact_idx_right.shape[0] > 0):
+                            rc_can = (hand_verts_cam_con[self.human_contact_idx_right] - obj_trans_fix_cam) @ R_obj_fix
+                            l_con = l_con + (rc_can - frame0_contact_right_can).pow(2).sum(dim=-1).mean()
+                    else:
+                        # Left-hand contact verts → canonical object space → SDF
+                        if self.human_contact_idx_left.shape[0] > 0:
+                            left_con_can = (hand_verts_cam_con[self.human_contact_idx_left] - obj_trans_fix_cam) @ R_obj_fix
+                            l_con = l_con + sdf_contact_loss(
+                                left_con_can, self._sdf_grid,
+                                self._sdf_origin, self._sdf_scale,
+                            )
+                        # Right-hand contact verts → canonical object space → SDF
+                        if self.human_contact_idx_right.shape[0] > 0:
+                            right_con_can = (hand_verts_cam_con[self.human_contact_idx_right] - obj_trans_fix_cam) @ R_obj_fix
+                            l_con = l_con + sdf_contact_loss(
+                                right_con_can, self._sdf_grid,
+                                self._sdf_origin, self._sdf_scale,
+                            )
                     r_loss = r_loss + cfg.w_refine_contact * l_con
                     r_log["rCon"] = l_con.item()
 
                     # R2. Contact coverage — maximise contact area
+                    # Skipped for non-first frames when lock_contact_from_frame0 is on.
                     l_cov = torch.tensor(0.0, device=cfg.device)
-                    if h_right.shape[0] > 0 and o_right.shape[0] > 0:
-                        l_cov = l_cov + contact_coverage_loss(
-                            h_right, o_right,
-                            threshold=cfg.refine_contact_threshold,
-                        )
-                    if h_left.shape[0] > 0 and o_left.shape[0] > 0:
-                        l_cov = l_cov + contact_coverage_loss(
-                            h_left, o_left,
-                            threshold=cfg.refine_contact_threshold,
-                        )
+                    if not (cfg.lock_contact_from_frame0 and seq_i > 0):
+                        if h_right.shape[0] > 0 and o_right.shape[0] > 0:
+                            l_cov = l_cov + contact_coverage_loss(
+                                h_right, o_right,
+                                threshold=cfg.refine_contact_threshold,
+                            )
+                        if h_left.shape[0] > 0 and o_left.shape[0] > 0:
+                            l_cov = l_cov + contact_coverage_loss(
+                                h_left, o_left,
+                                threshold=cfg.refine_contact_threshold,
+                            )
                     r_loss = r_loss + cfg.w_refine_coverage * l_cov
                     r_log["rCov"] = l_cov.item()
 
@@ -2569,7 +2976,8 @@ class ContactOptimizer:
                             r_log["rKP"] = l_rkp.item()
 
                     # R8. MANO hand pose prior from HaMeR — regularize towards predicted 3D pose
-                    if cfg.w_refine_mano_hand_prior > 0 and self._mano_hand_pose_left is not None:
+                    # Only applied on first frame; non-first frames skip MANO entirely.
+                    if cfg.w_refine_mano_hand_prior > 0 and self._mano_hand_pose_left is not None and seq_i == 0:
                         l_rmano = torch.tensor(0.0, device=cfg.device)
                         if frame_idx in self._mano_hand_pose_left:
                             mano_target_l = self._mano_hand_pose_left[frame_idx]
@@ -2584,7 +2992,8 @@ class ContactOptimizer:
 
                     # R9. MANO wrist orientation prior from HaMeR — compare
                     # wrist local rotation with MANO-derived target.
-                    if cfg.w_refine_mano_wrist_prior > 0 and self._mano_global_orient_left is not None:
+                    # Only applied on first frame; non-first frames skip MANO entirely.
+                    if cfg.w_refine_mano_wrist_prior > 0 and self._mano_global_orient_left is not None and seq_i == 0:
                         l_rwrist = torch.tensor(0.0, device=cfg.device)
                         smpl_parents = self.smpl_model.parents
                         Rx180 = torch.tensor(
@@ -2616,6 +3025,12 @@ class ContactOptimizer:
                             r_loss = r_loss + cfg.w_refine_mano_wrist_prior * l_rwrist
                             r_log["rWrst"] = l_rwrist.item()
 
+                    r_log["rTot"] = r_loss.item()
+
+                    # Record for loss curve plotting
+                    if _do_debug:
+                        _refine_loss_history.append(dict(r_log))
+
                     r_loss.backward()
                     refine_opt.step()
 
@@ -2624,7 +3039,7 @@ class ContactOptimizer:
                             and frame_bgr is not None
                             and r_it % cfg.debug_iter_interval == 0):
                         with torch.no_grad():
-                            refine_debug_dir = debug_dir.parent / "debug_refine_iterations"
+                            refine_debug_dir = debug_dir.parent / f"debug_refine_iterations_frame{seq_i}"
                             self._render_debug_iteration(
                                 frame_bgr, K, human_verts_r, obj_verts_fix,
                                 None, None,
@@ -2640,6 +3055,14 @@ class ContactOptimizer:
                                 obj_trans=obj_trans_fix,
                                 R_obj=R_obj_fix,
                             )
+
+                # Plot loss curves for refinement stage
+                if _do_debug and _refine_loss_history:
+                    self._plot_loss_curves(
+                        _refine_loss_history,
+                        output_dir / f"loss_curves_refine_frame{seq_i}.png",
+                        title=f"Refinement Stage Loss — Frame {seq_i}",
+                    )
 
                 # Copy refined hand poses back
                 left_hand_pose = left_hand_refine
@@ -2671,10 +3094,163 @@ class ContactOptimizer:
                 obj_aa_list[obj_map_idx] = rotmat_to_axis_angle(R_opt)
 
             prev_smpl_transl = smpl_transl.detach().clone()
+            prev_smpl_orient = smpl_orient.detach().clone()
+            prev_smpl_pose = smpl_pose.detach().clone()
+            if left_hand_pose is not None:
+                prev_left_hand = left_hand_pose.detach().clone()
+                if seq_i == 0:
+                    frame0_left_hand = left_hand_pose.detach().clone()
+            if right_hand_pose is not None:
+                prev_right_hand = right_hand_pose.detach().clone()
+                if seq_i == 0:
+                    frame0_right_hand = right_hand_pose.detach().clone()
             if obj_trans is not None:
                 prev_obj_trans = obj_trans.detach().clone()
             if obj_aa is not None:
                 prev_obj_aa = obj_aa.detach().clone()
+
+            # Save contact pairing for locked contact and temporal consistency.
+            if obj_verts is not None:
+                with torch.no_grad():
+                    _kw_tmp = build_smpl_kwargs(
+                        out_params, seq_i, cfg.smpl_model_type,
+                        self.smpl_model, cfg.device,
+                    )
+                    _kw_tmp["global_orient"] = smpl_orient
+                    _kw_tmp["body_pose"] = smpl_pose
+                    _kw_tmp["transl"] = smpl_transl
+                    if left_hand_pose is not None:
+                        _kw_tmp["left_hand_pose"] = left_hand_pose
+                    if right_hand_pose is not None:
+                        _kw_tmp["right_hand_pose"] = right_hand_pose
+                    smpl_out_tmp = self.smpl_model(**_kw_tmp)
+                    hv_gl = smpl_out_tmp.vertices[0]  # OpenGL space
+
+                    R_obj_end = axis_angle_to_rotmat_torch(obj_aa)
+                    obj_verts_can_tmp = torch.as_tensor(
+                        self.obj_canonical_verts, device=cfg.device,
+                        dtype=torch.float32,
+                    )
+                    obj_verts_cam_tmp = obj_verts_can_tmp @ R_obj_end.T + obj_trans
+                    obj_verts_gl = cam_to_opengl(obj_verts_cam_tmp)
+                    hv_cam_tmp = cam_to_opengl(hv_gl)
+
+                    # Distance threshold for determining actual contact.
+                    _lock_dist_thresh = cfg.lock_contact_threshold
+
+                    # -- Left hand --
+                    if (self.human_contact_idx_left.shape[0] > 0
+                            and self.object_contact_idx_left.shape[0] > 0):
+                        h_pts_gl = hv_gl[self.human_contact_idx_left]
+                        o_pts_gl = obj_verts_gl[self.object_contact_idx_left]
+                        # Nearest-neighbour pairing
+                        pair_dists = torch.cdist(
+                            h_pts_gl.unsqueeze(0), o_pts_gl.unsqueeze(0),
+                        ).squeeze(0)
+                        nn_dists, nn_obj_local = pair_dists.min(dim=1)
+                        nn_obj_global = self.object_contact_idx_left[nn_obj_local]
+                        rel_disp = (h_pts_gl - obj_verts_gl[nn_obj_global]).detach().clone()
+
+                        # Filter to only actually-contacting pairs
+                        in_contact_mask = nn_dists < _lock_dist_thresh
+
+                        if seq_i == 0 and cfg.lock_contact_from_frame0:
+                            if in_contact_mask.any():
+                                locked_h_idx = self.human_contact_idx_left[in_contact_mask].clone()
+                                locked_o_idx = nn_obj_global[in_contact_mask].clone()
+                                locked_disp = rel_disp[in_contact_mask]
+                                frame0_lock_left = {
+                                    "human_idx": locked_h_idx,
+                                    "obj_idx": locked_o_idx,
+                                    "rel_disp": locked_disp,
+                                }
+                                print(f"[lock_contact] Saved frame0 LEFT: "
+                                      f"{locked_disp.shape[0]} pairs "
+                                      f"(of {h_pts_gl.shape[0]} contactable, "
+                                      f"thresh={_lock_dist_thresh:.4f}), "
+                                      f"mean_disp={locked_disp.mean(0).tolist()}")
+                            else:
+                                print(f"[lock_contact] frame0 LEFT: "
+                                      f"0 of {h_pts_gl.shape[0]} contactable "
+                                      f"verts within thresh={_lock_dist_thresh:.4f}")
+
+                        # Canonical-space positions for temporal contact loss.
+                        # When lock_contact is on, temporal contact is skipped
+                        # for seq_i>0 anyway, so we store filtered positions.
+                        # Otherwise, store all contactable verts for compat.
+                        if cfg.lock_contact_from_frame0:
+                            if in_contact_mask.any():
+                                lc_cam = hv_cam_tmp[self.human_contact_idx_left[in_contact_mask]]
+                                prev_contact_left_can = (
+                                    (lc_cam - obj_trans) @ R_obj_end
+                                ).detach().clone()
+                        else:
+                            lc_cam = hv_cam_tmp[self.human_contact_idx_left]
+                            prev_contact_left_can = (
+                                (lc_cam - obj_trans) @ R_obj_end
+                            ).detach().clone()
+
+                    # -- Right hand --
+                    if (self.human_contact_idx_right.shape[0] > 0
+                            and self.object_contact_idx_right.shape[0] > 0):
+                        h_pts_gl = hv_gl[self.human_contact_idx_right]
+                        o_pts_gl = obj_verts_gl[self.object_contact_idx_right]
+                        pair_dists = torch.cdist(
+                            h_pts_gl.unsqueeze(0), o_pts_gl.unsqueeze(0),
+                        ).squeeze(0)
+                        nn_dists, nn_obj_local = pair_dists.min(dim=1)
+                        nn_obj_global = self.object_contact_idx_right[nn_obj_local]
+                        rel_disp = (h_pts_gl - obj_verts_gl[nn_obj_global]).detach().clone()
+
+                        # Filter to only actually-contacting pairs
+                        in_contact_mask = nn_dists < _lock_dist_thresh
+
+                        if seq_i == 0 and cfg.lock_contact_from_frame0:
+                            if in_contact_mask.any():
+                                locked_h_idx = self.human_contact_idx_right[in_contact_mask].clone()
+                                locked_o_idx = nn_obj_global[in_contact_mask].clone()
+                                locked_disp = rel_disp[in_contact_mask]
+                                frame0_lock_right = {
+                                    "human_idx": locked_h_idx,
+                                    "obj_idx": locked_o_idx,
+                                    "rel_disp": locked_disp,
+                                }
+                                print(f"[lock_contact] Saved frame0 RIGHT: "
+                                      f"{locked_disp.shape[0]} pairs "
+                                      f"(of {h_pts_gl.shape[0]} contactable, "
+                                      f"thresh={_lock_dist_thresh:.4f}), "
+                                      f"mean_disp={locked_disp.mean(0).tolist()}")
+                            else:
+                                print(f"[lock_contact] frame0 RIGHT: "
+                                      f"0 of {h_pts_gl.shape[0]} contactable "
+                                      f"verts within thresh={_lock_dist_thresh:.4f}")
+
+                        # Canonical-space positions for temporal contact loss
+                        if cfg.lock_contact_from_frame0:
+                            if in_contact_mask.any():
+                                rc_cam = hv_cam_tmp[self.human_contact_idx_right[in_contact_mask]]
+                                prev_contact_right_can = (
+                                    (rc_cam - obj_trans) @ R_obj_end
+                                ).detach().clone()
+                        else:
+                            rc_cam = hv_cam_tmp[self.human_contact_idx_right]
+                            prev_contact_right_can = (
+                                (rc_cam - obj_trans) @ R_obj_end
+                            ).detach().clone()
+
+                    # Render locked contact debug visualisation for frame 0.
+                    if (seq_i == 0 and cfg.lock_contact_from_frame0
+                            and K is not None
+                            and (frame0_lock_left is not None
+                                 or frame0_lock_right is not None)):
+                        self._render_locked_contact_debug(
+                            hv_gl.detach().cpu().numpy(),
+                            obj_verts_gl.detach().cpu().numpy(),
+                            frame0_lock_left, frame0_lock_right,
+                            K, frame_bgr.shape[0] if frame_bgr is not None else 720,
+                            frame_bgr.shape[1] if frame_bgr is not None else 1280,
+                            output_dir,
+                        )
 
             # Preview
             if cfg.render_preview:

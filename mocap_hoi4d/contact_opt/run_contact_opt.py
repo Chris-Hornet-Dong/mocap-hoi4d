@@ -71,6 +71,8 @@ def parse_args() -> argparse.Namespace:
                     help="Optimize SMPL-X hand pose parameters for grasping")
     ap.add_argument("--no-optimize-hand-pose", dest="optimize_hand_pose",
                     action="store_false")
+    ap.add_argument("--freeze-global-and-lower", action="store_true", default=False,
+                    help="Freeze global_orient, transl, and lower-body joint poses")
 
     # Loss weights
     ap.add_argument("--w-depth-human", type=float, default=1.0)
@@ -91,10 +93,36 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--hand-pca-comps", type=int, default=12,
                     help="Number of PCA components for hand prior (default: 12)")
     ap.add_argument("--w-obj-pose-reg", type=float, default=0.01)
+    ap.add_argument("--w-obj-pose-reg-frame0", type=float, default=5.0,
+                    help="Stronger object pose regularization for first frame")
     ap.add_argument("--w-temporal-smpl", type=float, default=0.5)
+    ap.add_argument("--w-temporal-smpl-orient", type=float, default=0.5,
+                    help="Temporal smoothness weight for global orient")
+    ap.add_argument("--w-temporal-smpl-pose", type=float, default=0.5,
+                    help="Temporal smoothness weight for body pose")
+    ap.add_argument("--w-temporal-hand", type=float, default=0.3,
+                    help="Temporal smoothness weight for hand pose")
     ap.add_argument("--w-temporal-obj", type=float, default=0.5)
     ap.add_argument("--w-temporal-obj-rot", type=float, default=0.5,
                     help="Temporal smoothness weight for object rotation")
+    ap.add_argument("--w-temporal-contact", type=float, default=5.0,
+                    help="Temporal consistency weight for contact vertex positions")
+    ap.add_argument("--w-hand-frame0-prior", type=float, default=1.0,
+                    help="Weight to pull non-first-frame hand pose toward frame-0 pose")
+    ap.add_argument("--lock-contact-from-frame0", action="store_true", default=False,
+                    help="Record frame-0 contact positions and enforce them on all subsequent frames")
+    ap.add_argument("--lock-contact-threshold", type=float, default=0.02,
+                    help="Distance threshold (m) for determining actual contact when locking (default: 0.02)")
+    ap.add_argument("--w-lock-contact", type=float, default=100.0,
+                    help="Weight for locked contact positions (used with --lock-contact-from-frame0)")
+
+    # MANO damping for non-first frames
+    ap.add_argument("--mano-nonframe0-scale", type=float, default=0.3,
+                    help="Scale MANO prior weights by this factor for frame > 0")
+    ap.add_argument("--mano-jitter-threshold", type=float, default=3.0,
+                    help="L2 norm threshold to detect MANO jitter between frames")
+    ap.add_argument("--mano-jitter-scale", type=float, default=0.05,
+                    help="Scale MANO prior weights by this when jitter is detected")
 
     ap.add_argument("--contact-threshold", type=float, default=0.005,
                     help="Contact distance threshold in meters")
@@ -160,6 +188,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--preview-fps", type=int, default=30)
     ap.add_argument("--debug-first-frame", action="store_true",
                     help="Render per-iteration debug images for the first frame")
+    ap.add_argument("--debug-num-frames", type=int, default=1,
+                    help="Number of frames (from 0) to export debug iterations for (default: 1)")
     ap.add_argument("--debug-iter-interval", type=int, default=5,
                     help="Render debug image every N iterations (default: 5)")
 
@@ -197,6 +227,7 @@ def main() -> None:
         lr_obj_transl=args.lr_obj_transl,
         lr_obj_rot=args.lr_obj_rot,
         optimize_hand_pose=args.optimize_hand_pose,
+        freeze_global_and_lower=args.freeze_global_and_lower,
         w_depth_human=args.w_depth_human,
         w_depth_object=args.w_depth_object,
         w_contact=args.w_contact,
@@ -209,9 +240,21 @@ def main() -> None:
         w_hand_pca_prior=args.w_hand_pca_prior,
         hand_pca_comps=args.hand_pca_comps,
         w_obj_pose_reg=args.w_obj_pose_reg,
+        w_obj_pose_reg_frame0=args.w_obj_pose_reg_frame0,
         w_temporal_smpl=args.w_temporal_smpl,
+        w_temporal_smpl_orient=args.w_temporal_smpl_orient,
+        w_temporal_smpl_pose=args.w_temporal_smpl_pose,
+        w_temporal_hand=args.w_temporal_hand,
         w_temporal_obj=args.w_temporal_obj,
         w_temporal_obj_rot=args.w_temporal_obj_rot,
+        w_temporal_contact=args.w_temporal_contact,
+        w_hand_frame0_prior=args.w_hand_frame0_prior,
+        lock_contact_from_frame0=args.lock_contact_from_frame0,
+        lock_contact_threshold=args.lock_contact_threshold,
+        w_lock_contact=args.w_lock_contact,
+        mano_nonframe0_scale=args.mano_nonframe0_scale,
+        mano_jitter_threshold=args.mano_jitter_threshold,
+        mano_jitter_scale=args.mano_jitter_scale,
         contact_threshold=args.contact_threshold,
         penetration_samples=args.penetration_samples,
         max_depth_points=args.max_depth_points,
@@ -242,6 +285,7 @@ def main() -> None:
         render_preview=args.render_preview,
         preview_fps=args.preview_fps,
         debug_first_frame=args.debug_first_frame,
+        debug_num_frames=args.debug_num_frames,
         debug_iter_interval=args.debug_iter_interval,
     )
 
