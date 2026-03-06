@@ -60,6 +60,12 @@ class Env:
         self.camera_pos = self.CAMERA_POS
         self.camera_following = self.CAMERA_FOLLOWING
         self.debug = kwargs.pop("debug", False)
+        self.dynamic_object = kwargs.pop("dynamic_object", False)
+        self.obj_ref_kp = kwargs.pop("obj_ref_kp", 0.0)
+        self.obj_ref_kd = kwargs.pop("obj_ref_kd", 0.0)
+        self.obj_ref_kp_orient = kwargs.pop("obj_ref_kp_orient", None)  # None → auto
+        self.obj_ref_kd_orient = kwargs.pop("obj_ref_kd_orient", None)  # None → auto
+        self.obj_term_threshold = kwargs.pop("obj_term_threshold", 0.0)
         self.ground_y = ground_y
         if graphics_device is None:
             graphics_device = compute_device
@@ -187,12 +193,17 @@ class Env:
             asset_opt.vhacd_params.max_convex_hulls = 32
             asset_opt.vhacd_params.max_num_vertices_per_ch = 64
             asset_opt.vhacd_params.resolution = 300000
-            # Objects (URDF): kinematic — position is set via root_tensor,
-            # matching the preview setup (fix_base_link + disable_gravity).
+            # Objects (URDF): kinematic or dynamic depending on setting.
             if character_model.endswith(".urdf"):
                 asset_opt.angular_damping = 2
-                asset_opt.fix_base_link = True
-                asset_opt.disable_gravity = True
+                if not self.dynamic_object:
+                    # Kinematic: position is set via root_tensor each step
+                    asset_opt.fix_base_link = True
+                    asset_opt.disable_gravity = True
+                else:
+                    # Dynamic: object is driven by physics (contact forces)
+                    asset_opt.fix_base_link = False
+                    asset_opt.disable_gravity = False
             asset = self.gym.load_asset(
                 self.sim,
                 os.path.abspath(os.path.dirname(character_model)),
@@ -275,6 +286,13 @@ class Env:
         contact_force_tensor = self.gym.acquire_net_contact_force_tensor(self.sim)
         contact_force_tensor = gymtorch.wrap_tensor(contact_force_tensor)
         self.contact_force_tensor = contact_force_tensor.view(len(self.envs), -1, 3)
+
+        # Force/torque tensors for applying external forces to rigid bodies
+        # Shape: (n_envs * num_links, 3) — flattened across envs
+        n_total_bodies = len(self.envs) * num_links
+        self.rb_force_tensor = torch.zeros((n_total_bodies, 3), dtype=torch.float32, device=self.device)
+        self.rb_torque_tensor = torch.zeros((n_total_bodies, 3), dtype=torch.float32, device=self.device)
+        self.n_links_per_env = num_links
 
         if self.actuated_dofs.size(-1) == self.joint_tensor.size(1):
             self.action_tensor = None
@@ -363,6 +381,9 @@ class Env:
                     gymtorch.unwrap_tensor(actor_ids), actor_ids.numel(),
                 )
             self.dof_updated_actors.clear()
+        # Apply object reference PD force (dynamic object with curriculum)
+        if self.dynamic_object and self.obj_ref_kp > 0 and self.has_objects and hasattr(self, 'target_link_tensor'):
+            self._apply_object_ref_force()
         for _ in range(self.frameskip):
             self.gym.simulate(self.sim)
         self.simulation_step += 1
@@ -724,8 +745,8 @@ class TrackingHumanoid(Env):
             self.sim, gymtorch.unwrap_tensor(targets)
         )
 
-        # Update object root states to follow reference trajectory
-        if self.has_objects and hasattr(self, 'target_link_tensor'):
+        # Update object root states to follow reference trajectory (kinematic only)
+        if self.has_objects and hasattr(self, 'target_link_tensor') and not self.dynamic_object:
             for obj_link_idx in self.object_root_indices:
                 obj_actor_idx = self.root_links.index(obj_link_idx)
                 self.root_tensor[:, obj_actor_idx, :7] = self.target_link_tensor[:, obj_link_idx, :7]
@@ -733,6 +754,66 @@ class TrackingHumanoid(Env):
             self.root_updated_actors.append(
                 self.actor_ids[:, 1:].flatten()
             )
+
+    def _apply_object_ref_force(self):
+        """Apply PD reference-tracking force/torque to dynamic object bodies.
+
+        F = Kp * (ref_pos - cur_pos) + Kd * (ref_vel - cur_vel)
+        T = Kp_orient * orient_error_expmap + Kd_orient * (ref_angvel - cur_angvel)
+
+        Position and orientation gains are separate because orientation torques
+        need much smaller gains to avoid violent oscillation.
+
+        Forces are applied in world frame via gym.apply_rigid_body_force_tensors.
+        """
+        kp = self.obj_ref_kp
+        kd = self.obj_ref_kd
+        # Orientation gains: default to 10% of position gains if not set
+        kp_o = self.obj_ref_kp_orient if self.obj_ref_kp_orient is not None else kp * 0.1
+        kd_o = self.obj_ref_kd_orient if self.obj_ref_kd_orient is not None else kd * 0.1
+        self.rb_force_tensor.zero_()
+        self.rb_torque_tensor.zero_()
+
+        for obj_link_idx in self.object_root_indices:
+            # Current object state from link_tensor
+            cur_pos = self.link_tensor[:, obj_link_idx, :3]       # (N, 3)
+            cur_orient = self.link_tensor[:, obj_link_idx, 3:7]   # (N, 4)
+            cur_linvel = self.link_tensor[:, obj_link_idx, 7:10]  # (N, 3)
+            cur_angvel = self.link_tensor[:, obj_link_idx, 10:13] # (N, 3)
+
+            # Reference state from target_link_tensor
+            ref_pos = self.target_link_tensor[:, obj_link_idx, :3]
+            ref_orient = self.target_link_tensor[:, obj_link_idx, 3:7]
+            ref_linvel = self.target_link_tensor[:, obj_link_idx, 7:10]
+            ref_angvel = self.target_link_tensor[:, obj_link_idx, 10:13]
+
+            # Position PD force
+            force = kp * (ref_pos - cur_pos) + kd * (ref_linvel - cur_linvel)
+
+            # Orientation PD torque (with separate, smaller gains)
+            orient_err = quat2expmap(quatmultiply(ref_orient, quatconj(cur_orient)))
+            torque = kp_o * orient_err + kd_o * (ref_angvel - cur_angvel)
+
+            # Write into flattened force tensors at the correct body indices
+            # rb index = env_idx * n_links_per_env + obj_link_idx
+            n = len(self.envs)
+            body_indices = torch.arange(n, device=self.device) * self.n_links_per_env + obj_link_idx
+            self.rb_force_tensor[body_indices] = force
+            self.rb_torque_tensor[body_indices] = torque
+
+        self.gym.apply_rigid_body_force_tensors(
+            self.sim,
+            gymtorch.unwrap_tensor(self.rb_force_tensor),
+            gymtorch.unwrap_tensor(self.rb_torque_tensor),
+            gymapi.ENV_SPACE,
+        )
+
+        # Debug log
+        if self.debug:
+            _lt = self.lifetime[0].item()
+            if _lt < 10 or _lt % 50 == 0:
+                print(f"[DBG obj_ref_force] life={_lt} kp={kp:.1f} kd={kd:.1f} kp_o={kp_o:.1f} kd_o={kd_o:.1f} "
+                      f"force_norm={force[0].norm().item():.3f} torque_norm={torque[0].norm().item():.3f}")
 
     # -----------------------------------------------------------------------
     # State init
@@ -859,7 +940,17 @@ class TrackingHumanoid(Env):
         r_eo = torch.exp(-15 * eo)
         r_ep = torch.exp(-15 * ep)
         r_eh = torch.exp(-5 * e_hand)
-        rew = 0.4 * r_eo + 0.4 * r_ep + 0.2 * r_eh
+
+        # Dynamic object: separate object tracking reward
+        if self.has_objects and self.dynamic_object:
+            obj_slice = slice(self.n_char_links, self.n_char_links + 1)
+            e_obj_p = e_p[:, obj_slice].sum(-1)  # object position error
+            e_obj_a = e_a[:, obj_slice].square_().sum(-1)  # object orient error
+            r_obj = torch.exp(-10 * e_obj_p) * 0.5 + torch.exp(-10 * e_obj_a) * 0.5
+            # Reweight: body 30% orient + 30% pos + 15% hand + 25% object
+            rew = 0.30 * r_eo + 0.30 * r_ep + 0.15 * r_eh + 0.25 * r_obj
+        else:
+            rew = 0.4 * r_eo + 0.4 * r_ep + 0.2 * r_eh
 
         self.e_hand = e_hand
         self.r_eo = r_eo
@@ -876,23 +967,26 @@ class TrackingHumanoid(Env):
         # === DEBUG LOG ===
         _lt = self.lifetime[0].item()
         if self.debug and (_lt < 10 or _lt % 50 == 0):
-            # Root position error
             _root_pos_err = (link_pos[0, 0] - target_pos[0, 0]).norm().item()
-            # All humanoid links position error (mean sqrt of e_p)
             _char_ep = e_p[0, :self.n_char_links].mean().sqrt().item()
-            # Object position error
             if self.has_objects:
                 _obj_ep = e_p[0, self.n_char_links].sqrt().item()
             else:
                 _obj_ep = 0.0
-            print(f"[DBG reward] life={_lt} | rew={rew[0].item():.4f} r_eo={r_eo[0].item():.4f} "
-                  f"r_ep={r_ep[0].item():.4f} r_eh={r_eh[0].item():.4f}")
+            _dbg = (f"[DBG reward] life={_lt} | rew={rew[0].item():.4f} r_eo={r_eo[0].item():.4f} "
+                    f"r_ep={r_ep[0].item():.4f} r_eh={r_eh[0].item():.4f}")
+            if self.has_objects and self.dynamic_object:
+                _dbg += f" r_obj={r_obj[0].item():.4f}"
+            print(_dbg)
             print(f"[DBG reward] root_pos_err={_root_pos_err:.4f} char_mean_ep={_char_ep:.4f} obj_ep={_obj_ep:.4f}")
             print(f"[DBG reward] sim_pos_root={link_pos[0, 0].tolist()} target_pos_root={target_pos[0, 0].tolist()}")
         # === END DEBUG ===
 
         if not self.training:
-            print(f"t={self.lifetime[0].item()} rew={rew[0].item():.4f} r_eo={r_eo[0].item():.4f} r_ep={r_ep[0].item():.4f} r_eh={r_eh[0].item():.4f}")
+            _msg = f"t={self.lifetime[0].item()} rew={rew[0].item():.4f} r_eo={r_eo[0].item():.4f} r_ep={r_ep[0].item():.4f} r_eh={r_eh[0].item():.4f}"
+            if self.has_objects and self.dynamic_object:
+                _msg += f" r_obj={r_obj[0].item():.4f}"
+            print(_msg)
 
         return rew.unsqueeze_(-1)
 
@@ -921,12 +1015,24 @@ class TrackingHumanoid(Env):
                 self.link_tensor[:, self.n_char_links:, :3]
                 - self.target_link_tensor[:, self.n_char_links:, :3]
             ).square_().sum(-1)
-            term_obj = (
-                torch.any(ep_obj > 0.5, -1)
-                .logical_or_((self.e_hand > 0.5).logical_and_(self.close_to_obj))
-                .logical_or_(self.r_eo < 0.001)
-                .logical_or_(self.r_ep < 0.1)
-            )
+
+            if self.dynamic_object and self.obj_term_threshold > 0:
+                # Dynamic object: terminate when object drifts beyond threshold (metres).
+                # ep_obj is squared distance, so compare with threshold^2.
+                obj_dist_sq_thresh = self.obj_term_threshold ** 2
+                term_obj = torch.any(ep_obj > obj_dist_sq_thresh, -1)
+                # Also terminate on very bad body tracking (policy totally diverged)
+                term_obj.logical_or_(self.r_eo < 0.001)
+                term_obj.logical_or_(self.r_ep < 0.05)
+            else:
+                term_obj = (
+                    torch.any(ep_obj > 0.5, -1)
+                    .logical_or_((self.e_hand > 0.5).logical_and_(self.close_to_obj))
+                    .logical_or_(self.r_eo < 0.001)
+                    .logical_or_(self.r_ep < 0.1)
+                )
+            # Only terminate after a few steps (avoid terminating on init jitter)
+            term_obj.logical_and_(self.lifetime > 2)
             term = term.logical_or_(term_obj)
 
         # === DEBUG LOG ===
@@ -938,21 +1044,24 @@ class TrackingHumanoid(Env):
                 _l = self.link_tensor[0, :, UP_AXIS] < self.contactable_links[0]
                 _contact_term = torch.any(torch.logical_and(_c, _l)).item()
                 if _contact_term and self.lifetime[0] > 1:
-                    # find which links caused termination
                     _bad = torch.logical_and(_c, _l).nonzero(as_tuple=True)[0].tolist()
                     _reasons.append(f"contact_term(links={_bad[:5]})")
             if self.has_objects:
                 _ep_obj0 = ep_obj[0]
-                if torch.any(_ep_obj0 > 0.5).item():
-                    _reasons.append(f"obj_pos_err({_ep_obj0.max().sqrt().item():.4f})")
+                _obj_dist = _ep_obj0.max().sqrt().item()
+                if self.dynamic_object and self.obj_term_threshold > 0:
+                    if _obj_dist > self.obj_term_threshold:
+                        _reasons.append(f"obj_drift({_obj_dist:.4f}>{self.obj_term_threshold:.2f}m)")
+                else:
+                    if torch.any(_ep_obj0 > 0.5).item():
+                        _reasons.append(f"obj_pos_err({_obj_dist:.4f})")
                 if (self.e_hand[0] > 0.5 and self.close_to_obj[0]).item():
                     _reasons.append(f"hand_err({self.e_hand[0].item():.4f})")
                 if (self.r_eo[0] < 0.001).item():
                     _reasons.append(f"orient_too_bad(r_eo={self.r_eo[0].item():.6f})")
-                if (self.r_ep[0] < 0.1).item():
+                if (self.r_ep[0] < 0.05 if self.dynamic_object else self.r_ep[0] < 0.1).item():
                     _reasons.append(f"pos_too_bad(r_ep={self.r_ep[0].item():.4f})")
             print(f"[DBG term] life={_lt} TERMINATED! reasons: {', '.join(_reasons)}")
-            # print actual root height
             print(f"[DBG term] root_y={self.root_tensor[0, 0, UP_AXIS].item():.4f}")
         # === END DEBUG ===
 

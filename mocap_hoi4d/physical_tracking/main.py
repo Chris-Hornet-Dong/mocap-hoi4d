@@ -237,6 +237,12 @@ def create_env(args, n_envs, metadata):
         n_envs,
         compute_device=args.device,
         debug=getattr(args, "debug", False),
+        dynamic_object=getattr(args, "dynamic_object", False),
+        obj_ref_kp=getattr(args, "obj_ref_kp", 0.0),
+        obj_ref_kd=getattr(args, "obj_ref_kd", 0.0),
+        obj_ref_kp_orient=getattr(args, "obj_ref_kp_orient", None),
+        obj_ref_kd_orient=getattr(args, "obj_ref_kd_orient", None),
+        obj_term_threshold=getattr(args, "obj_term_threshold", 0.0),
         **env_params,
     )
     env.build_motion_lib()
@@ -338,6 +344,36 @@ def cmd_train(args):
     TERMINATE_REWARD = TRAINING_PARAMS["terminate_reward"]
 
     buffer = dict(s=[], a=[], v=[], lp=[], v_=[], not_done=[], terminate=[], r=[])
+
+    # Object reference force curriculum decay
+    obj_ref_kp_init = getattr(args, "obj_ref_kp", 0.0)
+    obj_ref_kd_init = getattr(args, "obj_ref_kd", 0.0)
+    obj_ref_kp_orient_init = getattr(args, "obj_ref_kp_orient", None)
+    obj_ref_kd_orient_init = getattr(args, "obj_ref_kd_orient", None)
+    obj_ref_decay_start = getattr(args, "obj_ref_decay_start", 0)
+    obj_ref_decay_end = getattr(args, "obj_ref_decay_end", 0)
+
+    def _update_obj_ref_kp(cur_epoch):
+        if obj_ref_kp_init <= 0:
+            return
+        if obj_ref_decay_end <= obj_ref_decay_start:
+            # No decay: constant Kp
+            frac = 0.0
+        elif cur_epoch < obj_ref_decay_start:
+            frac = 0.0
+        elif cur_epoch >= obj_ref_decay_end:
+            frac = 1.0
+        else:
+            frac = (cur_epoch - obj_ref_decay_start) / (obj_ref_decay_end - obj_ref_decay_start)
+        scale = 1.0 - frac
+        env.obj_ref_kp = obj_ref_kp_init * scale
+        env.obj_ref_kd = obj_ref_kd_init * scale
+        if obj_ref_kp_orient_init is not None:
+            env.obj_ref_kp_orient = obj_ref_kp_orient_init * scale
+        if obj_ref_kd_orient_init is not None:
+            env.obj_ref_kd_orient = obj_ref_kd_orient_init * scale
+
+    _update_obj_ref_kp(epoch)
 
     model.eval()
     env.train()
@@ -480,6 +516,7 @@ def cmd_train(args):
             n_samples = advantages.size(0)
             actual_batch_size = min(BATCH_SIZE, n_samples)
             epoch += 1
+            _update_obj_ref_kp(epoch)
             model.train()
             policy_loss_list, value_loss_list = [], []
             _nan_diagnosed = False
@@ -533,12 +570,17 @@ def cmd_train(args):
                 vl = np.mean(value_loss_list)
                 r = rewards.view(-1).mean().item()
                 term = terminate_all.sum().item()
-                print(f"Epoch {epoch}: loss={pl:.4f}/{vl:.4f} rew={r:.4f} life={lifetime:.1f} term={term} -- {time.time()-tic:.2f}s")
+                _extra = ""
+                if env.dynamic_object and obj_ref_kp_init > 0:
+                    _extra = f" kp={env.obj_ref_kp:.1f}"
+                print(f"Epoch {epoch}: loss={pl:.4f}/{vl:.4f} rew={r:.4f} life={lifetime:.1f} term={term}{_extra} -- {time.time()-tic:.2f}s")
                 if logger:
                     logger.add_scalar("train/lifetime", lifetime, epoch)
                     logger.add_scalar("train/reward", r, epoch)
                     logger.add_scalar("train/loss_policy", pl, epoch)
                     logger.add_scalar("train/loss_value", vl, epoch)
+                    if env.dynamic_object and obj_ref_kp_init > 0:
+                        logger.add_scalar("train/obj_ref_kp", env.obj_ref_kp, epoch)
 
             if epoch % 50 == 0:
                 state = dict(
@@ -1337,6 +1379,23 @@ def main():
     p_train.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
     p_train.add_argument("--video-interval", type=int, default=500,
                          help="Record a rollout video every N epochs (0=disabled)")
+    p_train.add_argument("--dynamic-object", action="store_true",
+                         help="Make object dynamic (driven by contact forces, not kinematic)")
+    p_train.add_argument("--obj-ref-kp", type=float, default=0.0,
+                         help="Object reference PD force Kp (0=disabled). Used with --dynamic-object")
+    p_train.add_argument("--obj-ref-kd", type=float, default=0.0,
+                         help="Object reference PD force Kd (damping). Used with --dynamic-object")
+    p_train.add_argument("--obj-ref-kp-orient", type=float, default=None,
+                         help="Object orientation PD torque Kp (default: 10%% of --obj-ref-kp)")
+    p_train.add_argument("--obj-ref-kd-orient", type=float, default=None,
+                         help="Object orientation PD torque Kd (default: 10%% of --obj-ref-kd)")
+    p_train.add_argument("--obj-ref-decay-start", type=int, default=0,
+                         help="Epoch to start decaying obj-ref-kp (before this, full Kp)")
+    p_train.add_argument("--obj-ref-decay-end", type=int, default=0,
+                         help="Epoch when obj-ref-kp reaches 0 (linear decay from start to end)")
+    p_train.add_argument("--obj-term-threshold", type=float, default=0.0,
+                         help="Object early-termination distance threshold in metres (0=disabled). "
+                              "Reset episode when object drifts beyond this distance from reference.")
 
     # test
     p_test = sub.add_parser("test", help="Visual test")
@@ -1346,6 +1405,18 @@ def main():
     p_test.add_argument("--export-poses", default=None, help="Export pose pickle file")
     p_test.add_argument("--smpl-model-path", default=os.path.expanduser("~/work/assets/smpl-models"))
     p_test.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
+    p_test.add_argument("--dynamic-object", action="store_true",
+                         help="Make object dynamic (driven by contact forces)")
+    p_test.add_argument("--obj-ref-kp", type=float, default=0.0,
+                         help="Object reference PD force Kp (0=disabled)")
+    p_test.add_argument("--obj-ref-kd", type=float, default=0.0,
+                         help="Object reference PD force Kd")
+    p_test.add_argument("--obj-ref-kp-orient", type=float, default=None,
+                         help="Object orientation PD torque Kp (default: 10%% of --obj-ref-kp)")
+    p_test.add_argument("--obj-ref-kd-orient", type=float, default=None,
+                         help="Object orientation PD torque Kd (default: 10%% of --obj-ref-kd)")
+    p_test.add_argument("--obj-term-threshold", type=float, default=0.0,
+                         help="Object early-termination distance threshold in metres (0=disabled)")
 
     # export
     p_export = sub.add_parser("export", help="Export results to SMPLX format")
@@ -1354,6 +1425,18 @@ def main():
     p_export.add_argument("--device", type=int, default=0)
     p_export.add_argument("--smpl-model-path", default=os.path.expanduser("~/work/assets/smpl-models"))
     p_export.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
+    p_export.add_argument("--dynamic-object", action="store_true",
+                         help="Make object dynamic (driven by contact forces)")
+    p_export.add_argument("--obj-ref-kp", type=float, default=0.0,
+                         help="Object reference PD force Kp (0=disabled)")
+    p_export.add_argument("--obj-ref-kd", type=float, default=0.0,
+                         help="Object reference PD force Kd")
+    p_export.add_argument("--obj-ref-kp-orient", type=float, default=None,
+                         help="Object orientation PD torque Kp (default: 10%% of --obj-ref-kp)")
+    p_export.add_argument("--obj-ref-kd-orient", type=float, default=None,
+                         help="Object orientation PD torque Kd (default: 10%% of --obj-ref-kd)")
+    p_export.add_argument("--obj-term-threshold", type=float, default=0.0,
+                         help="Object early-termination distance threshold in metres (0=disabled)")
 
     args = parser.parse_args()
     if args.command == "prepare":
