@@ -491,6 +491,9 @@ def build_sim(args):
         R_fix = make_fix_rotation(deg)
         smpl_params = apply_fix_rotation_to_smpl(smpl_params, R_fix)
         obj_poses = apply_fix_rotation_to_obj_poses(obj_poses, R_fix)
+        # pelvis_offset lives in canonical space; must rotate it together
+        # so that root_pos = R_fix @ transl + R_fix @ offset = R_fix @ (transl + offset)
+        pelvis_offset = (R_fix @ pelvis_offset.astype(np.float64)).astype(np.float32)
 
     print("Loading camera intrinsics...")
     K = load_cam_K(args.cam_intrinsics)

@@ -32,7 +32,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--smpl-params-file", required=True, help="Aligned SMPL params .npz from align_smpl_to_depths.py")
     parser.add_argument("--smpl-model-path", required=True, help="SMPL model root path used by smplx.create")
-    parser.add_argument("--object-mesh-dir", required=True, help="Directory containing per-frame object posed meshes (e.g. frame_000123.ply)")
+    parser.add_argument("--object-mesh", required=True, help="Path to single object mesh file (e.g. object.ply/.obj)")
+    parser.add_argument("--object-poses-dir", required=True, help="Directory containing per-frame 4x4 pose .txt files (e.g. 000000.txt)")
     parser.add_argument("--depth-dir", required=True, help="Directory with frame_*.npz containing intrinsics")
     parser.add_argument("--frames-dir", required=True, help="Directory with RGB frames")
     parser.add_argument("--output-dir", required=True, help="Output directory")
@@ -238,15 +239,28 @@ def _maybe_flip_yz(points: np.ndarray, do_flip: bool) -> np.ndarray:
     return out
 
 
-def _list_frame_meshes(mesh_dir: Path) -> dict[int, Path]:
+def _list_frame_poses(poses_dir: Path) -> dict[int, Path]:
     out: dict[int, Path] = {}
-    for p in sorted(mesh_dir.glob("*.ply")):
+    for p in sorted(poses_dir.glob("*.txt")):
         idx = _parse_frame_idx_from_name(p.stem)
         if idx is None:
             continue
         if idx not in out:
             out[idx] = p
     return out
+
+
+def _load_pose_matrix(path: Path) -> np.ndarray:
+    mat = np.loadtxt(str(path), dtype=np.float64)
+    if mat.shape != (4, 4):
+        raise ValueError(f"Expected 4x4 pose matrix, got {mat.shape} in {path}")
+    return mat
+
+
+def _apply_pose_to_vertices(vertices: np.ndarray, pose: np.ndarray) -> np.ndarray:
+    R = pose[:3, :3]
+    t = pose[:3, 3]
+    return (vertices @ R.T) + t
 
 
 def _list_depth_paths(depth_dir: Path) -> dict[int, Path]:
@@ -378,7 +392,8 @@ def main() -> None:
 
     smpl_params_path = Path(args.smpl_params_file).expanduser().resolve()
     smpl_model_path = Path(args.smpl_model_path).expanduser().resolve()
-    object_mesh_dir = Path(args.object_mesh_dir).expanduser().resolve()
+    object_mesh_path = Path(args.object_mesh).expanduser().resolve()
+    object_poses_dir = Path(args.object_poses_dir).expanduser().resolve()
     depth_dir = Path(args.depth_dir).expanduser().resolve()
     frames_dir = Path(args.frames_dir).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
@@ -387,8 +402,10 @@ def main() -> None:
         raise FileNotFoundError(f"--smpl-params-file does not exist: {smpl_params_path}")
     if not smpl_model_path.exists():
         raise FileNotFoundError(f"--smpl-model-path does not exist: {smpl_model_path}")
-    if not object_mesh_dir.exists():
-        raise FileNotFoundError(f"--object-mesh-dir does not exist: {object_mesh_dir}")
+    if not object_mesh_path.exists():
+        raise FileNotFoundError(f"--object-mesh does not exist: {object_mesh_path}")
+    if not object_poses_dir.exists():
+        raise FileNotFoundError(f"--object-poses-dir does not exist: {object_poses_dir}")
     if not depth_dir.exists():
         raise FileNotFoundError(f"--depth-dir does not exist: {depth_dir}")
     if not frames_dir.exists():
@@ -404,11 +421,20 @@ def main() -> None:
     bg_color = _parse_color_01(args.bg_color)
 
     smpl_params, frame_indices = _load_smpl_params(smpl_params_path)
-    object_mesh_map = _list_frame_meshes(object_mesh_dir)
+    object_pose_map = _list_frame_poses(object_poses_dir)
     depth_map = _list_depth_paths(depth_dir)
 
-    if not object_mesh_map:
-        raise FileNotFoundError(f"No frame_*.ply found in {object_mesh_dir}")
+    # Load the single object mesh once
+    base_object_mesh = trimesh.load(str(object_mesh_path), force="mesh", process=False)
+    if not isinstance(base_object_mesh, trimesh.Trimesh):
+        raise ValueError(f"Failed to load object mesh as Trimesh from {object_mesh_path}")
+    base_object_vertices = np.asarray(base_object_mesh.vertices, dtype=np.float64)
+    base_object_faces = np.asarray(base_object_mesh.faces, dtype=np.int32)
+    if base_object_faces.ndim != 2 or base_object_faces.shape[1] != 3:
+        raise ValueError(f"Object mesh faces must be (N,3), got {base_object_faces.shape}")
+
+    if not object_pose_map:
+        raise FileNotFoundError(f"No pose .txt files found in {object_poses_dir}")
     if not depth_map:
         raise FileNotFoundError(f"No frame_*.npz found in {depth_dir}")
 
@@ -439,9 +465,9 @@ def main() -> None:
         frame_idx = int(frame_indices[seq_i])
 
         frame_path = _find_frame_image(frames_dir, frame_idx)
-        mesh_path = object_mesh_map.get(frame_idx)
+        pose_path = object_pose_map.get(frame_idx)
         depth_path = depth_map.get(frame_idx)
-        if frame_path is None or mesh_path is None or depth_path is None:
+        if frame_path is None or pose_path is None or depth_path is None:
             skipped_missing += 1
             continue
 
@@ -466,21 +492,15 @@ def main() -> None:
             disable_flip=bool(args.disable_human_mesh_yz_flip),
         )
 
-        object_mesh = trimesh.load(str(mesh_path), force="mesh", process=False)
-        if not isinstance(object_mesh, trimesh.Trimesh):
-            skipped_bad += 1
-            continue
-        object_vertices = np.asarray(object_mesh.vertices, dtype=np.float64)
+        pose_matrix = _load_pose_matrix(pose_path)
+        object_vertices = _apply_pose_to_vertices(base_object_vertices, pose_matrix)
         object_vertices = _object_vertices_for_render(
             object_vertices=object_vertices,
             intrinsics=intrinsics,
             shape_hw=frame_bgr.shape[:2],
             coord_mode=object_coord_mode,
         )
-        object_faces = np.asarray(object_mesh.faces, dtype=np.int32)
-        if object_faces.ndim != 2 or object_faces.shape[1] != 3:
-            skipped_bad += 1
-            continue
+        object_faces = base_object_faces.copy()
         if bool(args.reverse_object_faces):
             object_faces = object_faces[:, [0, 2, 1]]
 
@@ -553,7 +573,7 @@ def main() -> None:
     if rendered == 0:
         raise RuntimeError(
             "No preview frames rendered. "
-            "Please check frame/index alignment among --smpl-params-file, --object-mesh-dir, --depth-dir, and --frames-dir."
+            "Please check frame/index alignment among --smpl-params-file, --object-mesh, --object-poses-dir, --depth-dir, and --frames-dir."
         )
 
     preview_mp4 = output_dir / "human_object_overlay.mp4"
