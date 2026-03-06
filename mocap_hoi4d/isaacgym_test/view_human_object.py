@@ -29,7 +29,6 @@ import os
 import shutil
 import subprocess
 import sys
-import types
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -39,6 +38,8 @@ import trimesh
 
 from isaacgym import gymapi, gymtorch
 from scipy.spatial.transform import Rotation as Rot
+
+from .smplx_to_xml import smplx_to_humanoid_xml
 
 
 # ---------------------------------------------------------------------------
@@ -370,10 +371,9 @@ def generate_humanoid_xml(
     betas: np.ndarray,
     output_path: str,
 ) -> Tuple[str, np.ndarray]:
-    """Generate a humanoid.xml MJCF file from SMPLX betas using SMPL_Robot.
+    """Generate a humanoid.xml MJCF file from SMPLX betas.
 
-    The generated skeleton has joint offsets that match the given body shape,
-    eliminating mismatches between the SMPLX parameters and the physics model.
+    Uses the standalone SMPLX → MJCF conversion (no SMPLSim dependency).
 
     Returns:
         xml_path: Absolute path to the generated XML file.
@@ -383,77 +383,14 @@ def generate_humanoid_xml(
             the Pelvis body directly, so the correct root position is
             ``transl + pelvis_offset``.
     """
-    # Lazy import: bypass the heavy smpl_sim top-level __init__ which pulls in
-    # gymnasium, imageio, etc. that may not be installed.
-    _stub_name = "smpl_sim"
-    if _stub_name not in sys.modules or not hasattr(sys.modules[_stub_name], "__path__"):
-        import importlib.util
-        _smplsim_dir = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "..", "..", "..", "..", "SMPLSim",
-        )
-        _smplsim_dir = os.path.normpath(_smplsim_dir)
-        if not os.path.isdir(_smplsim_dir):
-            # Fallback: try common location
-            _smplsim_dir = os.path.expanduser("~/work/Projects/SMPLSim")
-        stub = types.ModuleType(_stub_name)
-        stub.__path__ = [os.path.join(_smplsim_dir, "smpl_sim")]
-        stub.__package__ = _stub_name
-        stub.__file__ = os.path.join(_smplsim_dir, "smpl_sim", "__init__.py")
-        sys.modules[_stub_name] = stub
-        sys.modules[f"{_stub_name}.envs"] = types.ModuleType(f"{_stub_name}.envs")
-        if _smplsim_dir not in sys.path:
-            sys.path.insert(0, _smplsim_dir)
 
-    from smpl_sim.smpllib.smpl_local_robot import SMPL_Robot  # noqa: E402
+    xml_path, pelvis_offset, height = smplx_to_humanoid_xml(
+        smpl_model_path, betas, output_path,
+    )
+    print(f"  Generated humanoid height: {height:.4f} m")
+    print(f"  Pelvis offset from origin: {pelvis_offset}")
 
-    # Resolve the SMPLX model directory.
-    # smpl_model_path may be the root (containing smplx/ subdir) or the subdir itself.
-    smplx_dir = smpl_model_path
-    if os.path.isdir(os.path.join(smpl_model_path, "smplx")):
-        smplx_dir = os.path.join(smpl_model_path, "smplx")
-
-    robot_cfg = {
-        "mesh": False,
-        "rel_joint_lm": False,
-        "upright_start": False,
-        "remove_toe": False,
-        "real_weight": True,
-        "real_weight_porpotion_capsules": True,
-        "real_weight_porpotion_boxes": True,
-        "replace_feet": True,
-        "big_ankle": True,
-        "freeze_hand": False,
-        "box_body": True,
-        "body_params": {},
-        "joint_params": {},
-        "geom_params": {},
-        "actuator_params": {},
-        "model": "smplx",
-        "ball_joint": False,
-        "create_vel_sensors": False,
-        "sim": "isaacgym",
-    }
-    smpl_robot = SMPL_Robot(robot_cfg, data_dir=smplx_dir)
-
-    betas_t = torch.tensor(betas[:1], dtype=torch.float32)
-    smpl_robot.load_from_skeleton(betas=betas_t, gender=[0])
-    print(f"  Generated humanoid height: {smpl_robot.height:.4f} m")
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    smpl_robot.write_xml(output_path)
-    print(f"  Wrote humanoid XML: {output_path}")
-
-    # Parse pelvis offset from the generated XML.
-    # The Pelvis <body pos="x y z"> encodes the shape-dependent offset from
-    # the SMPLX model origin to the pelvis joint.
-    import xml.etree.ElementTree as ET
-    tree = ET.parse(output_path)
-    pelvis_body = tree.find(".//body[@name='Pelvis']")
-    pelvis_pos = np.array([float(v) for v in pelvis_body.get("pos").split()])
-    print(f"  Pelvis offset from origin: {pelvis_pos}")
-
-    return os.path.abspath(output_path), pelvis_pos
+    return xml_path, pelvis_offset
 
 
 def smplx_to_dof_targets(
