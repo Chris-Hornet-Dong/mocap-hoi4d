@@ -100,8 +100,10 @@ def parse_args() -> argparse.Namespace:
                     help="Temporal smoothness weight for global orient")
     ap.add_argument("--w-temporal-smpl-pose", type=float, default=0.5,
                     help="Temporal smoothness weight for body pose")
-    ap.add_argument("--w-temporal-hand", type=float, default=0.3,
+    ap.add_argument("--w-temporal-hand", type=float, default=0.5,
                     help="Temporal smoothness weight for hand pose")
+    ap.add_argument("--w-temporal-head", type=float, default=5.0,
+                    help="Extra temporal smoothness weight for head/neck/spine joints")
     ap.add_argument("--w-temporal-obj", type=float, default=0.5)
     ap.add_argument("--w-temporal-obj-rot", type=float, default=0.5,
                     help="Temporal smoothness weight for object rotation")

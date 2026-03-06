@@ -640,11 +640,17 @@ class ContactOptimizer(DebugRenderMixin):
             # For non-first frames, initialize wrist rotations from previous
             # frame's optimised result to avoid sudden jumps caused by
             # inconsistent per-frame HaMeR MANO predictions.
+            # Also propagate head/neck/spine joints for temporal stability.
             if seq_i > 0 and prev_smpl_pose is not None:
                 with torch.no_grad():
                     # left wrist: body_pose indices 57:60, right wrist: 60:63
                     smpl_pose[0, 57:60] = prev_smpl_pose[0, 57:60]
                     smpl_pose[0, 60:63] = prev_smpl_pose[0, 60:63]
+                    # Head/neck/spine joints (0-indexed in body_pose 21 joints):
+                    #   2=Spine1, 5=Spine2, 8=Spine3, 11=Neck, 14=Head
+                    #   12=L_Collar, 13=R_Collar (shoulders also benefit)
+                    for _j in [2, 5, 8, 11, 12, 13, 14]:
+                        smpl_pose[0, _j*3:(_j+1)*3] = prev_smpl_pose[0, _j*3:(_j+1)*3]
 
             # Lower-body joint indices in body_pose (each joint = 3 values).
             # body_pose joints 1..21: 0=L_Hip,1=R_Hip,3=L_Knee,4=R_Knee,
@@ -1043,6 +1049,19 @@ class ContactOptimizer(DebugRenderMixin):
                     l_pose_tmp = (smpl_pose - prev_smpl_pose).pow(2).sum()
                     loss = loss + cfg.w_temporal_smpl_pose * l_pose_tmp
                     loss_log["spTmp"] = l_pose_tmp.item()
+
+                # 7b-2. Extra temporal smoothness for head/neck/spine joints
+                #       (joints 2,5,8,11,12,13,14 in body_pose, 0-indexed)
+                if prev_smpl_pose is not None and cfg.w_temporal_head > 0:
+                    _head_joints = [2, 5, 8, 11, 12, 13, 14]
+                    l_head_tmp = torch.tensor(0.0, device=cfg.device)
+                    for _j in _head_joints:
+                        l_head_tmp = l_head_tmp + (
+                            smpl_pose[0, _j*3:(_j+1)*3]
+                            - prev_smpl_pose[0, _j*3:(_j+1)*3]
+                        ).pow(2).sum()
+                    loss = loss + cfg.w_temporal_head * l_head_tmp
+                    loss_log["hdTmp"] = l_head_tmp.item()
 
                 # 7c. Temporal smoothness — hand pose
                 if cfg.w_temporal_hand > 0:

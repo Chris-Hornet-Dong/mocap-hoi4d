@@ -51,10 +51,11 @@ class ContactOptConfig:
     hand_pca_comps: int = 12
     w_obj_pose_reg: float = 0.01
     w_obj_pose_reg_frame0: float = 5.0    # stronger reg for first frame to stay close to input
-    w_temporal_smpl: float = 0.5
-    w_temporal_smpl_orient: float = 0.5   # temporal smoothness for global_orient
-    w_temporal_smpl_pose: float = 0.5     # temporal smoothness for body_pose
-    w_temporal_hand: float = 0.3          # temporal smoothness for hand_pose
+    w_temporal_smpl: float = 1.0
+    w_temporal_smpl_orient: float = 1.0   # temporal smoothness for global_orient
+    w_temporal_smpl_pose: float = 1.0     # temporal smoothness for body_pose
+    w_temporal_head: float = 5.0          # extra temporal smoothness for head/neck/spine
+    w_temporal_hand: float = 0.5          # temporal smoothness for hand_pose
     w_temporal_obj: float = 0.5
     w_temporal_obj_rot: float = 0.5
 
