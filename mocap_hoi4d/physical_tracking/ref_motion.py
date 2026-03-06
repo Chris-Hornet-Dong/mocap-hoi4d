@@ -190,7 +190,7 @@ class ReferenceMotion:
         self.motion_tensor_offset = torch.cumsum(
             torch.tensor([0] + [m[0].size(0) for m in self.motion[:-1]]), 0
         ).to(self.device)
-        self.has_translation_joint = torch.any(self.motion_joint_p_tensor[4] > 1e-6).item()
+        self.has_translation_joint = torch.any(self.motion_joint_p_tensor > 1e-6).item()
         self.motion_weight = np.array([1.0 / len(self.motion)] * len(self.motion))
 
         # Object activation per frame

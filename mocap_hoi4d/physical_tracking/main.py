@@ -233,6 +233,12 @@ def create_env(args, n_envs, metadata):
             for i in range(1, 4):
                 env_params["contactable_links"][s + finger + str(i)] = 0.1
 
+    # CLI overrides for config defaults
+    if getattr(args, "no_random_init", False):
+        env_params["random_init"] = False
+    if getattr(args, "episode_length", None) is not None:
+        env_params["episode_length"] = args.episode_length
+
     env = TrackingHumanoid(
         n_envs,
         compute_device=args.device,
@@ -243,6 +249,12 @@ def create_env(args, n_envs, metadata):
         obj_ref_kp_orient=getattr(args, "obj_ref_kp_orient", None),
         obj_ref_kd_orient=getattr(args, "obj_ref_kd_orient", None),
         obj_term_threshold=getattr(args, "obj_term_threshold", 0.0),
+        contact_reward_weight=getattr(args, "contact_reward_weight", 0.0),
+        contact_warmup_steps=getattr(args, "contact_warmup_steps", 3),
+        max_depenetration_velocity=getattr(args, "max_depenetration_velocity", 10.0),
+        num_position_iterations=getattr(args, "num_position_iterations", 4),
+        init_settle_steps=getattr(args, "init_settle_steps", 0),
+        init_settle_dump_dir=getattr(args, "init_settle_dump_dir", None),
         **env_params,
     )
     env.build_motion_lib()
@@ -638,6 +650,14 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
         cam_target,
     )
 
+    # Front view
+    cam_h3 = env.gym.create_camera_sensor(env.envs[0], cam_props)
+    env.gym.set_camera_location(
+        cam_h3, env.envs[0],
+        gymapi.Vec3(float(root_pos[0]), float(root_pos[1]) + 1.0, float(root_pos[2]) + 3.0),
+        cam_target,
+    )
+
     # Save env state to restore later
     was_training = env.training
     old_episode_length = env.episode_length
@@ -652,6 +672,7 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
 
     frames_diag = []
     frames_side = []
+    frames_front = []
 
     with torch.no_grad():
         for step in range(max_steps):
@@ -672,6 +693,11 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
                 gymapi.Vec3(float(cur_pos[0]) + 3.0, float(cur_pos[1]) + 0.5, float(cur_pos[2])),
                 ct,
             )
+            env.gym.set_camera_location(
+                cam_h3, env.envs[0],
+                gymapi.Vec3(float(cur_pos[0]), float(cur_pos[1]) + 1.0, float(cur_pos[2]) + 3.0),
+                ct,
+            )
 
             env.gym.step_graphics(env.sim)
             env.gym.render_all_camera_sensors(env.sim)
@@ -684,13 +710,17 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
             img2 = np.frombuffer(img_buf2, dtype=np.uint8).reshape(cam_height, cam_width, 4)[:, :, :3]
             frames_side.append(img2)
 
+            img_buf3 = env.gym.get_camera_image(env.sim, env.envs[0], cam_h3, gymapi.IMAGE_COLOR)
+            img3 = np.frombuffer(img_buf3, dtype=np.uint8).reshape(cam_height, cam_width, 4)[:, :, :3]
+            frames_front.append(img3)
+
             if dones[0]:
                 break
 
     # Stitch side-by-side and write video via ffmpeg
     video_path = os.path.join(video_dir, f"epoch_{epoch:06d}.mp4")
     h, w = frames_diag[0].shape[:2]
-    combined_w = w * 2
+    combined_w = w * 3
     process = (
         ffmpeg
         .input("pipe:", format="rawvideo", pix_fmt="rgb24",
@@ -700,8 +730,8 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
         .overwrite_output()
         .run_async(pipe_stdin=True, quiet=True)
     )
-    for f_diag, f_side in zip(frames_diag, frames_side):
-        combined = np.concatenate([f_diag, f_side], axis=1)
+    for f_diag, f_side, f_front in zip(frames_diag, frames_side, frames_front):
+        combined = np.concatenate([f_diag, f_side, f_front], axis=1)
         process.stdin.write(combined.tobytes())
     process.stdin.close()
     process.wait()
@@ -1396,6 +1426,23 @@ def main():
     p_train.add_argument("--obj-term-threshold", type=float, default=0.0,
                          help="Object early-termination distance threshold in metres (0=disabled). "
                               "Reset episode when object drifts beyond this distance from reference.")
+    p_train.add_argument("--contact-reward-weight", type=float, default=0.0,
+                         help="Weight for contact-maintenance reward (0=disabled). "
+                              "Encourages keeping init-frame hand-object contacts.")
+    p_train.add_argument("--contact-warmup-steps", type=int, default=3,
+                         help="Number of simulation steps before recording init contacts")
+    p_train.add_argument("--no-random-init", action="store_true",
+                         help="Force starting from frame 0 (override config random_init=True)")
+    p_train.add_argument("--episode-length", type=int, default=None,
+                         help="Override episode length from config (e.g. 30 for short debug runs)")
+    p_train.add_argument("--max-depenetration-velocity", type=float, default=10.0,
+                         help="PhysX max depenetration velocity (default 10, was 1000)")
+    p_train.add_argument("--num-position-iterations", type=int, default=4,
+                         help="PhysX solver position iterations (default 4)")
+    p_train.add_argument("--init-settle-steps", type=int, default=0,
+                         help="Physics-only settle steps after reset to resolve interpenetration (0=disabled)")
+    p_train.add_argument("--init-settle-dump-dir", default=None,
+                         help="Directory to dump hand-object contact detail images after init settle")
 
     # test
     p_test = sub.add_parser("test", help="Visual test")
@@ -1417,6 +1464,22 @@ def main():
                          help="Object orientation PD torque Kd (default: 10%% of --obj-ref-kd)")
     p_test.add_argument("--obj-term-threshold", type=float, default=0.0,
                          help="Object early-termination distance threshold in metres (0=disabled)")
+    p_test.add_argument("--contact-reward-weight", type=float, default=0.0,
+                         help="Weight for contact-maintenance reward (0=disabled)")
+    p_test.add_argument("--contact-warmup-steps", type=int, default=3,
+                         help="Number of simulation steps before recording init contacts")
+    p_test.add_argument("--no-random-init", action="store_true",
+                         help="Force starting from frame 0 (override config random_init=True)")
+    p_test.add_argument("--episode-length", type=int, default=None,
+                         help="Override episode length from config")
+    p_test.add_argument("--max-depenetration-velocity", type=float, default=10.0,
+                         help="PhysX max depenetration velocity (default 10)")
+    p_test.add_argument("--num-position-iterations", type=int, default=4,
+                         help="PhysX solver position iterations (default 4)")
+    p_test.add_argument("--init-settle-steps", type=int, default=0,
+                         help="Physics-only settle steps after reset to resolve interpenetration (0=disabled)")
+    p_test.add_argument("--init-settle-dump-dir", default=None,
+                         help="Directory to dump hand-object contact detail images after init settle")
 
     # export
     p_export = sub.add_parser("export", help="Export results to SMPLX format")
@@ -1437,6 +1500,22 @@ def main():
                          help="Object orientation PD torque Kd (default: 10%% of --obj-ref-kd)")
     p_export.add_argument("--obj-term-threshold", type=float, default=0.0,
                          help="Object early-termination distance threshold in metres (0=disabled)")
+    p_export.add_argument("--contact-reward-weight", type=float, default=0.0,
+                         help="Weight for contact-maintenance reward (0=disabled)")
+    p_export.add_argument("--contact-warmup-steps", type=int, default=3,
+                         help="Number of simulation steps before recording init contacts")
+    p_export.add_argument("--no-random-init", action="store_true",
+                         help="Force starting from frame 0 (override config random_init=True)")
+    p_export.add_argument("--episode-length", type=int, default=None,
+                         help="Override episode length from config")
+    p_export.add_argument("--max-depenetration-velocity", type=float, default=10.0,
+                         help="PhysX max depenetration velocity (default 10)")
+    p_export.add_argument("--num-position-iterations", type=int, default=4,
+                         help="PhysX solver position iterations (default 4)")
+    p_export.add_argument("--init-settle-steps", type=int, default=0,
+                         help="Physics-only settle steps after reset to resolve interpenetration (0=disabled)")
+    p_export.add_argument("--init-settle-dump-dir", default=None,
+                         help="Directory to dump hand-object contact detail images after init settle")
 
     args = parser.parse_args()
     if args.command == "prepare":

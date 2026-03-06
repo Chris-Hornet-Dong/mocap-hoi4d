@@ -66,6 +66,12 @@ class Env:
         self.obj_ref_kp_orient = kwargs.pop("obj_ref_kp_orient", None)  # None → auto
         self.obj_ref_kd_orient = kwargs.pop("obj_ref_kd_orient", None)  # None → auto
         self.obj_term_threshold = kwargs.pop("obj_term_threshold", 0.0)
+        self.contact_reward_weight = kwargs.pop("contact_reward_weight", 0.0)
+        self.contact_warmup_steps = kwargs.pop("contact_warmup_steps", 3)
+        self.max_depenetration_velocity = kwargs.pop("max_depenetration_velocity", 10.0)
+        self.num_position_iterations = kwargs.pop("num_position_iterations", 4)
+        self.init_settle_steps = kwargs.pop("init_settle_steps", 0)
+        self.init_settle_dump_dir = kwargs.pop("init_settle_dump_dir", None)
         self.ground_y = ground_y
         if graphics_device is None:
             graphics_device = compute_device
@@ -148,12 +154,12 @@ class Env:
         p.physx.num_threads = 4
         p.physx.solver_type = 1
         p.physx.num_subscenes = 4
-        p.physx.num_position_iterations = 4
+        p.physx.num_position_iterations = self.num_position_iterations
         p.physx.num_velocity_iterations = 0
         p.physx.contact_offset = 0.01
         p.physx.rest_offset = 0.0
         p.physx.bounce_threshold_velocity = 0.2
-        p.physx.max_depenetration_velocity = 1000.0
+        p.physx.max_depenetration_velocity = self.max_depenetration_velocity
         p.physx.default_buffer_size_multiplier = 5.0
         p.physx.max_gpu_contact_pairs = 8 * 1024 * 1024
         p.physx.contact_collection = gymapi.ContactCollection(gymapi.ContactCollection.CC_LAST_SUBSTEP)
@@ -345,6 +351,7 @@ class Env:
         self.root_updated_actors.append(self.actor_ids[env_ids].flatten())
         self.dof_updated_actors.append(self.actor_ids_having_dofs[env_ids].flatten())
         self.lifetime[env_ids] = 0
+        self.init_contact_mask[env_ids] = False
 
         # === DEBUG LOG ===
         if self.debug and 0 in env_ids:
@@ -359,6 +366,287 @@ class Env:
                 _or = ref_root[_i, 1]  # object root
                 print(f"[DBG reset_envs] env0: obj_root_pos={_or[:3].tolist()}, obj_root_orient={_or[3:7].tolist()}")
         # === END DEBUG ===
+
+        # Init settle: run physics-only steps to resolve interpenetration
+        if self.init_settle_steps > 0 and self.has_objects:
+            self._run_init_settle(env_ids, ref_root, ref_link, ref_joint)
+
+    def _run_init_settle(self, env_ids, ref_root, ref_link, ref_joint):
+        """Resolve interpenetration while preserving hand-object contact.
+
+        Strategy: "physics settle with clamped deviation"
+        - Let PhysX naturally resolve penetration via collision response.
+        - After each sim step, clamp hand DOFs so they can't deviate from the
+          reference by more than a gradually increasing budget.
+        - Non-hand DOFs and root/object states are reset to reference each step.
+        - This keeps fingers close to the reference grasp while allowing just
+          enough movement to escape penetration.
+
+        The max_deviation budget starts at 0 and grows linearly each step,
+        so the first few steps only allow tiny corrections and later steps
+        permit larger ones if penetration is deep.
+
+        Results are cached per (motion_id, motion_time) so settle only runs once
+        per unique initial frame.
+        """
+        n_settle = self.init_settle_steps
+        if n_settle <= 0:
+            return
+
+        # Reference joint positions (K, n_dofs)
+        if ref_joint.dim() == 3:
+            ref_joint_pos = ref_joint[:, :, 0].clone()
+        else:
+            ref_joint_pos = ref_joint.clone()
+
+        # Build hand DOF indices set for clamping
+        hand_dof_set = self._get_hand_dof_indices()
+
+        # --- Cache lookup ---
+        # Try to apply cached settle results for each env.
+        # Cache key: (motion_id, motion_time_rounded)
+        if not hasattr(self, '_settle_cache'):
+            self._settle_cache = {}
+
+        env_ids_np = env_ids.cpu().numpy()
+        uncached_mask = []  # indices into env_ids that need computation
+        for i, eid in enumerate(env_ids_np):
+            mid = int(self.tracking_motion_ids[eid])
+            mt = round(float(self.tracking_motion_times[eid]), 6)
+            cache_key = (mid, mt)
+            if cache_key in self._settle_cache:
+                # Apply cached hand DOF deltas
+                cached_deltas = self._settle_cache[cache_key]
+                for di, delta in cached_deltas.items():
+                    self.joint_tensor[eid, di, 0] += delta
+                self.dof_updated_actors.append(self.actor_ids_having_dofs[eid:eid+1].flatten())
+                # Update PD targets
+                if hasattr(self, 'target_joint_pos'):
+                    if self.action_tensor is None:
+                        self.target_joint_pos[eid] = self.joint_tensor[eid, :, 0]
+                    else:
+                        self.target_joint_pos[eid] = self.joint_tensor[eid, self.actuated_dofs, 0]
+            else:
+                uncached_mask.append(i)
+
+        if not uncached_mask:
+            if self.debug:
+                print(f"[DBG init_settle] All {len(env_ids)} envs served from cache")
+            return
+
+        # Only run settle for uncached envs
+        settle_local_ids = torch.tensor(uncached_mask, dtype=torch.long, device=self.device)
+        settle_env_ids = env_ids[settle_local_ids]
+        settle_ref_root = ref_root[settle_local_ids]
+        settle_ref_joint_pos = ref_joint_pos[settle_local_ids]
+
+        if self.debug:
+            print(f"[DBG init_settle] Cache hit: {len(env_ids) - len(uncached_mask)}, "
+                  f"computing: {len(uncached_mask)}")
+
+        # Per-step deviation budget (radians) — grows linearly
+        # e.g. 10 steps: step0=0.02, step9=0.20
+        dev_per_step = 0.02  # how much extra deviation each step allows
+
+        # Set PD targets to reference pose (hold pose during settle)
+        if hasattr(self, 'target_joint_pos'):
+            for ei, eid in enumerate(settle_env_ids):
+                self.target_joint_pos[eid] = settle_ref_joint_pos[ei]
+            self.gym.set_dof_position_target_tensor(
+                self.sim, gymtorch.unwrap_tensor(self.target_joint_pos.contiguous())
+            )
+
+        for s in range(n_settle):
+            # Reset root states (humanoid + object) to reference each step
+            # This prevents the body from drifting; only DOFs evolve.
+            for ei, eid in enumerate(settle_env_ids):
+                self.root_tensor[eid] = settle_ref_root[ei]
+                self.root_tensor[eid, :, 7:13] = 0.0  # zero velocities
+                # Reset non-hand DOFs to reference (keep body pose stable)
+                if self.action_tensor is None:
+                    self.joint_tensor[eid, :, 0] = settle_ref_joint_pos[ei]
+                else:
+                    self.joint_tensor[eid, self.actuated_dofs, 0] = settle_ref_joint_pos[ei]
+                self.joint_tensor[eid, :, 1] = 0.0  # zero velocities
+            self.root_updated_actors.append(self.actor_ids[settle_env_ids].flatten())
+            self.dof_updated_actors.append(self.actor_ids_having_dofs[settle_env_ids].flatten())
+
+            # Commit state
+            if self.root_updated_actors:
+                actor_ids = torch.unique(torch.cat(self.root_updated_actors))
+                self.gym.set_actor_root_state_tensor_indexed(
+                    self.sim, gymtorch.unwrap_tensor(self.root_tensor),
+                    gymtorch.unwrap_tensor(actor_ids), actor_ids.numel(),
+                )
+                self.root_updated_actors.clear()
+            if self.dof_updated_actors:
+                actor_ids = torch.unique(torch.cat(self.dof_updated_actors))
+                self.gym.set_dof_state_tensor_indexed(
+                    self.sim, gymtorch.unwrap_tensor(self.joint_tensor),
+                    gymtorch.unwrap_tensor(actor_ids), actor_ids.numel(),
+                )
+                self.dof_updated_actors.clear()
+
+            # Simulate one step — PhysX resolves collisions
+            self.gym.simulate(self.sim)
+            self.gym.fetch_results(self.sim, True)
+            self._refresh_tensors()
+
+            # Clamp hand DOFs: limit deviation from reference
+            max_dev = dev_per_step * (s + 1)
+            for ei, eid in enumerate(settle_env_ids):
+                for di in hand_dof_set:
+                    ref_val = settle_ref_joint_pos[ei, di]
+                    cur_val = self.joint_tensor[eid, di, 0]
+                    clamped = torch.clamp(cur_val, ref_val - max_dev, ref_val + max_dev)
+                    self.joint_tensor[eid, di, 0] = clamped
+
+            if self.debug and s % 3 == 0:
+                hand_idx = self.hand_link_indices
+                hand_forces = self.contact_force_tensor[settle_env_ids][:, hand_idx, :]
+                force_mag = hand_forces.norm(dim=-1)
+                print(f"[DBG init_settle] step {s}: max_dev={max_dev:.3f}rad "
+                      f"max_hand_force={force_mag.max().item():.1f}N")
+
+        # After settling: collect hand DOF deltas and cache them
+        settled_hand_deltas = {}  # ei → {di: delta}
+        for ei, eid in enumerate(settle_env_ids):
+            deltas = {}
+            for di in hand_dof_set:
+                delta = self.joint_tensor[eid, di, 0].item() - settle_ref_joint_pos[ei, di].item()
+                if abs(delta) > 1e-7:
+                    deltas[di] = delta
+            settled_hand_deltas[ei] = deltas
+
+        # Write to cache
+        for ei, eid in enumerate(settle_env_ids):
+            eid_np = eid.item() if hasattr(eid, 'item') else int(eid)
+            mid = int(self.tracking_motion_ids[eid_np])
+            mt = round(float(self.tracking_motion_times[eid_np]), 6)
+            cache_key = (mid, mt)
+            self._settle_cache[cache_key] = settled_hand_deltas[ei]
+
+        # Reset full state to reference, then apply settled hand DOF values
+        for ei, eid in enumerate(settle_env_ids):
+            self.root_tensor[eid] = settle_ref_root[ei]
+            self.root_tensor[eid, :, 7:13] = 0.0
+            if self.action_tensor is None:
+                self.joint_tensor[eid, :, 0] = settle_ref_joint_pos[ei]
+            else:
+                self.joint_tensor[eid, self.actuated_dofs, 0] = settle_ref_joint_pos[ei]
+            self.joint_tensor[eid, :, 1] = 0.0
+            # Write back settled hand DOF deltas
+            for di, delta in settled_hand_deltas[ei].items():
+                self.joint_tensor[eid, di, 0] += delta
+        self.root_updated_actors.append(self.actor_ids[settle_env_ids].flatten())
+        self.dof_updated_actors.append(self.actor_ids_having_dofs[settle_env_ids].flatten())
+
+        # Update PD targets to match settled pose
+        if hasattr(self, 'target_joint_pos'):
+            for ei, eid in enumerate(settle_env_ids):
+                if self.action_tensor is None:
+                    self.target_joint_pos[eid] = self.joint_tensor[eid, :, 0]
+                else:
+                    self.target_joint_pos[eid] = self.joint_tensor[eid, self.actuated_dofs, 0]
+
+        if self.debug:
+            delta_vals = []
+            for ei in range(len(settle_env_ids)):
+                delta_vals.extend(abs(d) for d in settled_hand_deltas[ei].values())
+            max_d = max(delta_vals) if delta_vals else 0
+            mean_d = sum(delta_vals) / len(delta_vals) if delta_vals else 0
+            print(f"[DBG init_settle] Settled {len(settle_env_ids)} envs in {n_settle} steps. "
+                  f"Hand DOFs adjusted: {len(delta_vals)}, max={max_d:.4f}rad, mean={mean_d:.4f}rad")
+
+        # Dump hand-object contact detail images
+        if self.init_settle_dump_dir and 0 in env_ids:
+            self._dump_init_settle_images(0)
+
+    def _get_hand_dof_indices(self):
+        """Get the set of DOF indices (in joint_tensor) that belong to hand links."""
+        if not hasattr(self, 'ref_motion') or self.ref_motion is None:
+            return set()
+        skeleton = self.ref_motion.skeleton
+        dofs = skeleton.dofs  # list of (name, link_id, dof_global_idx, lo, hi)
+        selected_dofs = self.ref_motion.dofs  # list of global_dof_idx actually used
+        hand_set = set(self.hand_link_indices)
+
+        result = set()
+        for pos_in_tensor, gdof_idx in enumerate(selected_dofs):
+            for dof_entry in dofs:
+                if dof_entry[2] == gdof_idx:
+                    if dof_entry[1] in hand_set:
+                        result.add(pos_in_tensor)
+                    break
+        return result
+
+    def _dump_init_settle_images(self, env_id):
+        """Export close-up images of left/right hand vs object after init settle."""
+        import os
+
+        dump_dir = self.init_settle_dump_dir
+        os.makedirs(dump_dir, exist_ok=True)
+
+        cam_props = gymapi.CameraProperties()
+        cam_props.width = 1280
+        cam_props.height = 960
+        cam_props.enable_tensors = False
+
+        link_pos = self.link_tensor[env_id].cpu()
+
+        # Left wrist center
+        if self.left_wrist_links:
+            lw_pos = link_pos[self.left_wrist_links[0], :3].numpy()
+        else:
+            lw_pos = link_pos[0, :3].numpy()
+        # Right wrist center
+        if self.right_wrist_links:
+            rw_pos = link_pos[self.right_wrist_links[0], :3].numpy()
+        else:
+            rw_pos = link_pos[0, :3].numpy()
+        # Object center
+        if self.has_objects:
+            obj_pos = link_pos[self.n_char_links, :3].numpy()
+        else:
+            obj_pos = link_pos[0, :3].numpy()
+
+        views = []
+        # Left hand close-up: camera from multiple angles around left wrist
+        lh_center = 0.5 * (lw_pos + obj_pos)
+        views.append(("left_hand_front", lh_center, [0.0, 0.3, 0.8]))
+        views.append(("left_hand_side", lh_center, [0.8, 0.3, 0.0]))
+        views.append(("left_hand_top", lh_center, [0.0, 0.8, 0.3]))
+
+        # Right hand close-up
+        rh_center = 0.5 * (rw_pos + obj_pos)
+        views.append(("right_hand_front", rh_center, [0.0, 0.3, 0.8]))
+        views.append(("right_hand_side", rh_center, [-0.8, 0.3, 0.0]))
+        views.append(("right_hand_top", rh_center, [0.0, 0.8, 0.3]))
+
+        self.gym.step_graphics(self.sim)
+
+        for name, center, offset in views:
+            cam = self.gym.create_camera_sensor(self.envs[env_id], cam_props)
+            target = gymapi.Vec3(float(center[0]), float(center[1]), float(center[2]))
+            cam_pos = gymapi.Vec3(
+                float(center[0] + offset[0]),
+                float(center[1] + offset[1]),
+                float(center[2] + offset[2]),
+            )
+            self.gym.set_camera_location(cam, self.envs[env_id], cam_pos, target)
+            self.gym.render_all_camera_sensors(self.sim)
+
+            img_buf = self.gym.get_camera_image(
+                self.sim, self.envs[env_id], cam, gymapi.IMAGE_COLOR
+            )
+            img = np.frombuffer(img_buf, dtype=np.uint8).reshape(
+                cam_props.height, cam_props.width, 4
+            )[:, :, :3]
+
+            from PIL import Image
+            fpath = os.path.join(dump_dir, f"settle_{name}.png")
+            Image.fromarray(img).save(fpath)
+            print(f"[init_settle] Saved {fpath}")
 
     def do_simulation(self):
         if self.root_updated_actors:
@@ -404,6 +692,9 @@ class Env:
             self.gym.fetch_results(self.sim, True)
             self._refresh_tensors()
             self.lifetime += 1
+            # Snapshot hand-object contacts after warmup settles
+            if self.contact_reward_weight > 0 and self.has_objects:
+                self._detect_init_contacts()
             if self.viewer is not None:
                 self.viewer_advance = False
 
@@ -621,6 +912,18 @@ class TrackingHumanoid(Env):
         self.right_wrist_links = sorted(sum([v for n, v in links.items() if "R_Wrist" in n], []))
         self.n_envs_range = np.arange(n_envs)
 
+        # All hand link indices (fingers + wrists) — used for contact detection
+        self.hand_link_indices = sorted(set(
+            self.left_finger_links + self.left_wrist_links +
+            self.right_finger_links + self.right_wrist_links
+        ))
+        # Per-env mask: which hand links had contact with object at init (after warmup)
+        # Shape: (n_envs, n_hand_links) — True if link was in contact at init
+        n_hand = len(self.hand_link_indices)
+        self.init_contact_mask = torch.zeros(
+            (n_envs, n_hand), dtype=torch.bool, device=self.device
+        )
+
         # Contactable links for termination
         if self.contactable_links_cfg:
             contact = np.full((n_envs, n_links), 0.2)
@@ -754,6 +1057,81 @@ class TrackingHumanoid(Env):
             self.root_updated_actors.append(
                 self.actor_ids[:, 1:].flatten()
             )
+
+    def _detect_init_contacts(self):
+        """Snapshot hand-object contacts at warmup step for contact-maintenance reward.
+
+        Called every step but only records for envs where lifetime == contact_warmup_steps.
+        Uses net contact force on hand links combined with proximity to object as a proxy
+        for hand-object contact (IsaacGym net_contact_force is per-body, not per-pair).
+        """
+        warmup_envs = (self.lifetime == self.contact_warmup_steps).nonzero(as_tuple=True)[0]
+        if warmup_envs.numel() == 0:
+            return
+
+        hand_idx = self.hand_link_indices  # list of link indices
+        obj_pos = self.link_tensor[warmup_envs, self.n_char_links:self.n_char_links + 1, :3]  # (K,1,3)
+        hand_pos = self.link_tensor[warmup_envs][:, hand_idx, :3]  # (K, n_hand, 3)
+
+        # Proximity check: hand link within 0.15m of object center-of-mass
+        dist_to_obj = (hand_pos - obj_pos).norm(dim=-1)  # (K, n_hand)
+        close_mask = dist_to_obj < 0.15
+
+        # Contact force check: any axis > 0.5 N
+        hand_forces = self.contact_force_tensor[warmup_envs][:, hand_idx, :]  # (K, n_hand, 3)
+        has_force = hand_forces.abs().max(dim=-1).values > 0.5  # (K, n_hand)
+
+        # Contact = close to object AND has contact force
+        contact = close_mask & has_force  # (K, n_hand)
+        self.init_contact_mask[warmup_envs] = contact
+
+        if self.debug:
+            for i, eid in enumerate(warmup_envs[:2].tolist()):
+                n_contacts = contact[i].sum().item()
+                if n_contacts > 0:
+                    cidx = contact[i].nonzero(as_tuple=True)[0].tolist()
+                    link_names = [hand_idx[c] for c in cidx]
+                    print(f"[DBG init_contact] env={eid} life={self.contact_warmup_steps} "
+                          f"n_contacts={n_contacts} link_ids={link_names[:10]}")
+                else:
+                    print(f"[DBG init_contact] env={eid} life={self.contact_warmup_steps} NO contacts detected")
+
+    def _compute_contact_reward(self):
+        """Compute reward for maintaining init-frame hand-object contacts.
+
+        For each env:
+        - If no init contacts were recorded → reward = 1.0 (no penalty)
+        - Otherwise: reward = fraction of init-contact links that currently
+          have contact force AND are still close to the object.
+        Returns: (n_envs,) tensor in [0, 1].
+        """
+        n_envs = len(self.envs)
+        hand_idx = self.hand_link_indices
+
+        # Current hand contact force
+        hand_forces = self.contact_force_tensor[:, hand_idx, :]  # (N, n_hand, 3)
+        has_force = hand_forces.abs().max(dim=-1).values > 0.5  # (N, n_hand)
+
+        # Current proximity to object
+        obj_pos = self.link_tensor[:, self.n_char_links:self.n_char_links + 1, :3]  # (N, 1, 3)
+        hand_pos = self.link_tensor[:, hand_idx, :3]  # (N, n_hand, 3)
+        dist = (hand_pos - obj_pos).norm(dim=-1)  # (N, n_hand)
+        close = dist < 0.20  # slightly more lenient than init detection
+
+        # Current contact with object = force AND close
+        cur_contact = has_force & close  # (N, n_hand)
+
+        # Fraction of init contacts maintained
+        init_contacts = self.init_contact_mask  # (N, n_hand)
+        n_init = init_contacts.float().sum(-1).clamp(min=1)  # avoid div by 0
+        n_maintained = (cur_contact & init_contacts).float().sum(-1)
+        r_contact = n_maintained / n_init
+
+        # Envs with no init contacts get reward = 1 (don't penalize)
+        no_init = ~init_contacts.any(-1)
+        r_contact[no_init] = 1.0
+
+        return r_contact
 
     def _apply_object_ref_force(self):
         """Apply PD reference-tracking force/torque to dynamic object bodies.
@@ -964,6 +1342,13 @@ class TrackingHumanoid(Env):
             r_acc = torch.exp(a.mul_(-self.fps * self.fps).mul_(self.lifetime > 2))
             rew += 0.05 * r_acc
 
+        # Contact-maintenance reward: encourage keeping init-frame contacts
+        if self.contact_reward_weight > 0 and self.has_objects:
+            r_contact = self._compute_contact_reward()
+            # Only activate after warmup (contacts not yet recorded before that)
+            r_contact.mul_(self.lifetime > self.contact_warmup_steps)
+            rew += self.contact_reward_weight * r_contact
+
         # === DEBUG LOG ===
         _lt = self.lifetime[0].item()
         if self.debug and (_lt < 10 or _lt % 50 == 0):
@@ -977,6 +1362,8 @@ class TrackingHumanoid(Env):
                     f"r_ep={r_ep[0].item():.4f} r_eh={r_eh[0].item():.4f}")
             if self.has_objects and self.dynamic_object:
                 _dbg += f" r_obj={r_obj[0].item():.4f}"
+            if self.contact_reward_weight > 0 and self.has_objects:
+                _dbg += f" r_contact={r_contact[0].item():.4f}(n_init={self.init_contact_mask[0].sum().item()})"
             print(_dbg)
             print(f"[DBG reward] root_pos_err={_root_pos_err:.4f} char_mean_ep={_char_ep:.4f} obj_ep={_obj_ep:.4f}")
             print(f"[DBG reward] sim_pos_root={link_pos[0, 0].tolist()} target_pos_root={target_pos[0, 0].tolist()}")
@@ -986,6 +1373,8 @@ class TrackingHumanoid(Env):
             _msg = f"t={self.lifetime[0].item()} rew={rew[0].item():.4f} r_eo={r_eo[0].item():.4f} r_ep={r_ep[0].item():.4f} r_eh={r_eh[0].item():.4f}"
             if self.has_objects and self.dynamic_object:
                 _msg += f" r_obj={r_obj[0].item():.4f}"
+            if self.contact_reward_weight > 0 and self.has_objects:
+                _msg += f" r_contact={r_contact[0].item():.4f}"
             print(_msg)
 
         return rew.unsqueeze_(-1)
