@@ -239,6 +239,23 @@ def create_env(args, n_envs, metadata):
     if getattr(args, "episode_length", None) is not None:
         env_params["episode_length"] = args.episode_length
 
+    # Scale hand-related reward weights via CLI
+    _hand_prefixes = ("L_Index", "L_Middle", "L_Pinky", "L_Ring", "L_Thumb",
+                      "R_Index", "R_Middle", "R_Pinky", "R_Ring", "R_Thumb",
+                      "L_Wrist", "R_Wrist")
+    hand_orient_scale = getattr(args, "hand_orient_weight_scale", 1.0)
+    hand_pos_rel_scale = getattr(args, "hand_pos_related_weight_scale", 1.0)
+    if hand_orient_scale != 1.0:
+        for k in list(env_params["key_link_weights_orient"]):
+            if any(k.startswith(p) for p in _hand_prefixes):
+                env_params["key_link_weights_orient"][k] *= hand_orient_scale
+        print(f"[Config] Scaled hand orient weights by {hand_orient_scale}")
+    if hand_pos_rel_scale != 1.0:
+        for k in list(env_params["key_link_weights_pos_related"]):
+            if any(k.startswith(p) for p in _hand_prefixes):
+                env_params["key_link_weights_pos_related"][k] *= hand_pos_rel_scale
+        print(f"[Config] Scaled hand pos_related weights by {hand_pos_rel_scale}")
+
     env = TrackingHumanoid(
         n_envs,
         compute_device=args.device,
@@ -254,7 +271,11 @@ def create_env(args, n_envs, metadata):
         max_depenetration_velocity=getattr(args, "max_depenetration_velocity", 10.0),
         num_position_iterations=getattr(args, "num_position_iterations", 4),
         init_settle_steps=getattr(args, "init_settle_steps", 0),
+        settle_attract_steps=getattr(args, "settle_attract_steps", 0),
+        settle_attract_force=getattr(args, "settle_attract_force", 5.0),
+        settle_attract_radius=getattr(args, "settle_attract_radius", 0.08),
         init_settle_dump_dir=getattr(args, "init_settle_dump_dir", None),
+        settle_adhesion_kp=getattr(args, "settle_adhesion_kp", 0.0),
         action_scale_factor=getattr(args, "action_scale_factor", 1.0),
         vel_reward_weight=getattr(args, "vel_reward_weight", 0.0),
         **env_params,
@@ -627,11 +648,12 @@ def cmd_train(args):
 
 
 def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
-                          cam_width=640, cam_height=480, fps=30):
+                          cam_width=480, cam_height=480, fps=30):
     """Record a short rollout video using camera sensors (works in headless).
 
-    Creates camera sensors on env 0, runs the current policy for up to
-    ``max_steps`` steps (or until termination), writes an mp4 video.
+    Creates 4 camera sensors (front, left, right, top) on env 0, runs the
+    current policy for up to ``max_steps`` steps (or until termination),
+    writes an mp4 video in a 2x2 grid layout.
     """
     from isaacgym import gymapi
     import ffmpeg
@@ -645,30 +667,37 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
     cam_props.enable_tensors = False
 
     root_pos = env.root_tensor[0, 0, :3].cpu().numpy()
-    cam_target = gymapi.Vec3(float(root_pos[0]), float(root_pos[1]) + 0.8, float(root_pos[2]))
+    rx, ry, rz = float(root_pos[0]), float(root_pos[1]), float(root_pos[2])
+    cam_target = gymapi.Vec3(rx, ry + 0.5, rz)
 
-    cam_h = env.gym.create_camera_sensor(env.envs[0], cam_props)
-    env.gym.set_camera_location(
-        cam_h, env.envs[0],
-        gymapi.Vec3(float(root_pos[0]) + 2.0, float(root_pos[1]) + 1.5, float(root_pos[2]) + 2.0),
-        cam_target,
-    )
+    # Camera distance — closer than before for single-env zoom-in
+    D = 1.8  # distance from target
 
-    # Side view
-    cam_h2 = env.gym.create_camera_sensor(env.envs[0], cam_props)
+    # Front view (+Z direction)
+    cam_front = env.gym.create_camera_sensor(env.envs[0], cam_props)
     env.gym.set_camera_location(
-        cam_h2, env.envs[0],
-        gymapi.Vec3(float(root_pos[0]) + 3.0, float(root_pos[1]) + 0.5, float(root_pos[2])),
-        cam_target,
-    )
+        cam_front, env.envs[0],
+        gymapi.Vec3(rx, ry + 0.5, rz + D), cam_target)
 
-    # Front view
-    cam_h3 = env.gym.create_camera_sensor(env.envs[0], cam_props)
+    # Left view (+X direction)
+    cam_left = env.gym.create_camera_sensor(env.envs[0], cam_props)
     env.gym.set_camera_location(
-        cam_h3, env.envs[0],
-        gymapi.Vec3(float(root_pos[0]), float(root_pos[1]) + 1.0, float(root_pos[2]) + 3.0),
-        cam_target,
-    )
+        cam_left, env.envs[0],
+        gymapi.Vec3(rx + D, ry + 0.5, rz), cam_target)
+
+    # Right view (-X direction)
+    cam_right = env.gym.create_camera_sensor(env.envs[0], cam_props)
+    env.gym.set_camera_location(
+        cam_right, env.envs[0],
+        gymapi.Vec3(rx - D, ry + 0.5, rz), cam_target)
+
+    # Top view (looking down)
+    cam_top = env.gym.create_camera_sensor(env.envs[0], cam_props)
+    env.gym.set_camera_location(
+        cam_top, env.envs[0],
+        gymapi.Vec3(rx, ry + D + 0.5, rz + 0.01), cam_target)
+
+    cams = [cam_front, cam_left, cam_right, cam_top]
 
     # Save env state to restore later
     was_training = env.training
@@ -682,9 +711,8 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
     env.done.fill_(True)
     env.reset_done()
 
-    frames_diag = []
-    frames_side = []
-    frames_front = []
+    # frames_grid[i] collects frames for camera i (front, left, right, top)
+    frames_grid = [[] for _ in range(4)]
 
     with torch.no_grad():
         for step in range(max_steps):
@@ -692,62 +720,57 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
             actions = model.act(obs, stochastic=False)
             obs_, rews, dones, info = env.step(actions)
 
-            # Update camera to follow humanoid
+            # Update cameras to follow humanoid
             cur_pos = env.root_tensor[0, 0, :3].cpu().numpy()
-            ct = gymapi.Vec3(float(cur_pos[0]), float(cur_pos[1]) + 0.8, float(cur_pos[2]))
+            cx, cy, cz = float(cur_pos[0]), float(cur_pos[1]), float(cur_pos[2])
+            ct = gymapi.Vec3(cx, cy + 0.5, cz)
+
             env.gym.set_camera_location(
-                cam_h, env.envs[0],
-                gymapi.Vec3(float(cur_pos[0]) + 2.0, float(cur_pos[1]) + 1.5, float(cur_pos[2]) + 2.0),
-                ct,
-            )
+                cam_front, env.envs[0],
+                gymapi.Vec3(cx, cy + 0.5, cz + D), ct)
             env.gym.set_camera_location(
-                cam_h2, env.envs[0],
-                gymapi.Vec3(float(cur_pos[0]) + 3.0, float(cur_pos[1]) + 0.5, float(cur_pos[2])),
-                ct,
-            )
+                cam_left, env.envs[0],
+                gymapi.Vec3(cx + D, cy + 0.5, cz), ct)
             env.gym.set_camera_location(
-                cam_h3, env.envs[0],
-                gymapi.Vec3(float(cur_pos[0]), float(cur_pos[1]) + 1.0, float(cur_pos[2]) + 3.0),
-                ct,
-            )
+                cam_right, env.envs[0],
+                gymapi.Vec3(cx - D, cy + 0.5, cz), ct)
+            env.gym.set_camera_location(
+                cam_top, env.envs[0],
+                gymapi.Vec3(cx, cy + D + 0.5, cz + 0.01), ct)
 
             env.gym.step_graphics(env.sim)
             env.gym.render_all_camera_sensors(env.sim)
 
-            img_buf = env.gym.get_camera_image(env.sim, env.envs[0], cam_h, gymapi.IMAGE_COLOR)
-            img = np.frombuffer(img_buf, dtype=np.uint8).reshape(cam_height, cam_width, 4)[:, :, :3]
-            frames_diag.append(img)
-
-            img_buf2 = env.gym.get_camera_image(env.sim, env.envs[0], cam_h2, gymapi.IMAGE_COLOR)
-            img2 = np.frombuffer(img_buf2, dtype=np.uint8).reshape(cam_height, cam_width, 4)[:, :, :3]
-            frames_side.append(img2)
-
-            img_buf3 = env.gym.get_camera_image(env.sim, env.envs[0], cam_h3, gymapi.IMAGE_COLOR)
-            img3 = np.frombuffer(img_buf3, dtype=np.uint8).reshape(cam_height, cam_width, 4)[:, :, :3]
-            frames_front.append(img3)
+            for i, cam_h in enumerate(cams):
+                img_buf = env.gym.get_camera_image(env.sim, env.envs[0], cam_h, gymapi.IMAGE_COLOR)
+                img = np.frombuffer(img_buf, dtype=np.uint8).reshape(cam_height, cam_width, 4)[:, :, :3]
+                frames_grid[i].append(img)
 
             if dones[0]:
                 break
 
-    # Stitch side-by-side and write video via ffmpeg
+    # Stitch into 2x2 grid and write video via ffmpeg
     video_path = os.path.join(video_dir, f"epoch_{epoch:06d}.mp4")
-    h, w = frames_diag[0].shape[:2]
-    combined_w = w * 3
+    h, w = frames_grid[0][0].shape[:2]
+    grid_w, grid_h = w * 2, h * 2
     process = (
         ffmpeg
         .input("pipe:", format="rawvideo", pix_fmt="rgb24",
-               s=f"{combined_w}x{h}", r=fps)
+               s=f"{grid_w}x{grid_h}", r=fps)
         .output(video_path, vcodec="libx264", pix_fmt="yuv420p",
                 crf=23, preset="fast")
         .overwrite_output()
         .run_async(pipe_stdin=True, quiet=True)
     )
-    for f_diag, f_side, f_front in zip(frames_diag, frames_side, frames_front):
-        combined = np.concatenate([f_diag, f_side, f_front], axis=1)
+    n_frames = len(frames_grid[0])
+    for fi in range(n_frames):
+        top_row = np.concatenate([frames_grid[0][fi], frames_grid[1][fi]], axis=1)
+        bot_row = np.concatenate([frames_grid[2][fi], frames_grid[3][fi]], axis=1)
+        combined = np.concatenate([top_row, bot_row], axis=0)
         process.stdin.write(combined.tobytes())
     process.stdin.close()
     process.wait()
-    print(f"[Video] Saved epoch {epoch} rollout ({len(frames_diag)} frames) -> {video_path}")
+    print(f"[Video] Saved epoch {epoch} rollout ({n_frames} frames, 2x2 grid) -> {video_path}")
 
     # Restore env state
     env.episode_length = old_episode_length
@@ -1453,8 +1476,18 @@ def main():
                          help="PhysX solver position iterations (default 4)")
     p_train.add_argument("--init-settle-steps", type=int, default=0,
                          help="Physics-only settle steps after reset to resolve interpenetration (0=disabled)")
+    p_train.add_argument("--settle-attract-steps", type=int, default=0,
+                         help="Extra attract steps after settle repulsion to increase hand-object contact (0=disabled)")
+    p_train.add_argument("--settle-attract-force", type=float, default=5.0,
+                         help="Force magnitude (N) pulling non-contacting finger links toward object during attract phase")
+    p_train.add_argument("--settle-attract-radius", type=float, default=0.08,
+                         help="Max distance (m) from object COM for attract force to apply")
     p_train.add_argument("--init-settle-dump-dir", default=None,
                          help="Directory to dump hand-object contact detail images after init settle")
+    p_train.add_argument("--settle-adhesion-kp", type=float, default=0.0,
+                         help="Spring stiffness (N/m) for adhesion forces on settle-detected contacts (0=disabled). "
+                              "After settle, hand links in contact with the object are anchored; "
+                              "during simulation, spring forces pull them toward the anchor points.")
     p_train.add_argument("--action-scale-factor", type=float, default=1.0,
                          help="Scale factor for action residual range (1.0=full joint range, "
                               "0.1=10%% of joint range). Smaller values limit how far policy "
@@ -1462,6 +1495,12 @@ def main():
     p_train.add_argument("--vel-reward-weight", type=float, default=0.0,
                          help="Weight for velocity tracking reward (0=disabled). "
                               "Penalises link velocity deviation from reference motion.")
+    p_train.add_argument("--hand-orient-weight-scale", type=float, default=1.0,
+                         help="Scale factor for hand link orientation tracking weights "
+                              "(applied to key_link_weights_orient). <1 = looser hand tracking.")
+    p_train.add_argument("--hand-pos-related-weight-scale", type=float, default=1.0,
+                         help="Scale factor for hand-object relative position weights "
+                              "(applied to key_link_weights_pos_related). <1 = looser hand-object tracking.")
 
     # test
     p_test = sub.add_parser("test", help="Visual test")
@@ -1497,8 +1536,20 @@ def main():
                          help="PhysX solver position iterations (default 4)")
     p_test.add_argument("--init-settle-steps", type=int, default=0,
                          help="Physics-only settle steps after reset to resolve interpenetration (0=disabled)")
+    p_test.add_argument("--settle-attract-steps", type=int, default=0,
+                         help="Extra attract steps after settle repulsion to increase hand-object contact (0=disabled)")
+    p_test.add_argument("--settle-attract-force", type=float, default=5.0,
+                         help="Force magnitude (N) pulling non-contacting finger links toward object during attract phase")
+    p_test.add_argument("--settle-attract-radius", type=float, default=0.08,
+                         help="Max distance (m) from object COM for attract force to apply")
     p_test.add_argument("--init-settle-dump-dir", default=None,
                          help="Directory to dump hand-object contact detail images after init settle")
+    p_test.add_argument("--settle-adhesion-kp", type=float, default=0.0,
+                         help="Spring stiffness (N/m) for adhesion forces on settle-detected contacts (0=disabled)")
+    p_test.add_argument("--hand-orient-weight-scale", type=float, default=1.0,
+                         help="Scale factor for hand link orientation tracking weights")
+    p_test.add_argument("--hand-pos-related-weight-scale", type=float, default=1.0,
+                         help="Scale factor for hand-object relative position weights")
 
     # export
     p_export = sub.add_parser("export", help="Export results to SMPLX format")
@@ -1533,8 +1584,20 @@ def main():
                          help="PhysX solver position iterations (default 4)")
     p_export.add_argument("--init-settle-steps", type=int, default=0,
                          help="Physics-only settle steps after reset to resolve interpenetration (0=disabled)")
+    p_export.add_argument("--settle-attract-steps", type=int, default=0,
+                         help="Extra attract steps after settle repulsion to increase hand-object contact (0=disabled)")
+    p_export.add_argument("--settle-attract-force", type=float, default=5.0,
+                         help="Force magnitude (N) pulling non-contacting finger links toward object during attract phase")
+    p_export.add_argument("--settle-attract-radius", type=float, default=0.08,
+                         help="Max distance (m) from object COM for attract force to apply")
     p_export.add_argument("--init-settle-dump-dir", default=None,
                          help="Directory to dump hand-object contact detail images after init settle")
+    p_export.add_argument("--settle-adhesion-kp", type=float, default=0.0,
+                         help="Spring stiffness (N/m) for adhesion forces on settle-detected contacts (0=disabled)")
+    p_export.add_argument("--hand-orient-weight-scale", type=float, default=1.0,
+                         help="Scale factor for hand link orientation tracking weights")
+    p_export.add_argument("--hand-pos-related-weight-scale", type=float, default=1.0,
+                         help="Scale factor for hand-object relative position weights")
 
     args = parser.parse_args()
     if args.command == "prepare":

@@ -71,7 +71,11 @@ class Env:
         self.max_depenetration_velocity = kwargs.pop("max_depenetration_velocity", 10.0)
         self.num_position_iterations = kwargs.pop("num_position_iterations", 4)
         self.init_settle_steps = kwargs.pop("init_settle_steps", 0)
+        self.settle_attract_steps = kwargs.pop("settle_attract_steps", 0)
+        self.settle_attract_force = kwargs.pop("settle_attract_force", 5.0)
+        self.settle_attract_radius = kwargs.pop("settle_attract_radius", 0.08)
         self.init_settle_dump_dir = kwargs.pop("init_settle_dump_dir", None)
+        self.settle_adhesion_kp = kwargs.pop("settle_adhesion_kp", 0.0)
         self.action_scale_factor = kwargs.pop("action_scale_factor", 1.0)
         self.vel_reward_weight = kwargs.pop("vel_reward_weight", 0.0)
         self.ground_y = ground_y
@@ -356,6 +360,7 @@ class Env:
         self.dof_updated_actors.append(self.actor_ids_having_dofs[env_ids].flatten())
         self.lifetime[env_ids] = 0
         self.init_contact_mask[env_ids] = False
+        self.adhesion_mask[env_ids] = False
 
         # === DEBUG LOG ===
         if self.debug and 0 in env_ids:
@@ -419,8 +424,15 @@ class Env:
             mt = round(float(self.tracking_motion_times[eid]), 6)
             cache_key = (mid, mt)
             if cache_key in self._settle_cache:
-                # Apply cached hand DOF deltas
-                cached_deltas = self._settle_cache[cache_key]
+                # Apply cached hand DOF deltas and adhesion data
+                cache_entry = self._settle_cache[cache_key]
+                # Support both old (dict of deltas) and new (dict with 'deltas' key) cache formats
+                if isinstance(cache_entry, dict) and 'deltas' in cache_entry:
+                    cached_deltas = cache_entry['deltas']
+                    self.adhesion_mask[eid] = cache_entry['adhesion_mask'].to(self.device)
+                    self.adhesion_anchor_local[eid] = cache_entry['adhesion_anchor_local'].to(self.device)
+                else:
+                    cached_deltas = cache_entry
                 for di, delta in cached_deltas.items():
                     self.joint_tensor[eid, di, 0] += delta
                 self.dof_updated_actors.append(self.actor_ids_having_dofs[eid:eid+1].flatten())
@@ -459,6 +471,14 @@ class Env:
             self.gym.set_dof_position_target_tensor(
                 self.sim, gymtorch.unwrap_tensor(self.target_joint_pos.contiguous())
             )
+
+        # Prepare per-step image dumping if dump_dir is set
+        _dump_steps = self.init_settle_dump_dir and 0 in env_ids
+        if _dump_steps:
+            _step_dump_dir = os.path.join(self.init_settle_dump_dir, "steps")
+            os.makedirs(_step_dump_dir, exist_ok=True)
+            # Dump the initial state (step -1, before any settle)
+            self._dump_settle_step_image(0, _step_dump_dir, "settle", -1)
 
         for s in range(n_settle):
             # Reset root states (humanoid + object) to reference each step
@@ -512,6 +532,185 @@ class Env:
                 print(f"[DBG init_settle] step {s}: max_dev={max_dev:.3f}rad "
                       f"max_hand_force={force_mag.max().item():.1f}N")
 
+            # Per-step image dump
+            if _dump_steps:
+                self._dump_settle_step_image(0, _step_dump_dir, "settle", s)
+
+        # --- Attract phase: CCD IK to pull non-contacting fingertips toward object ---
+        # After settle, we have a decent hand pose. Now use inverse kinematics
+        # to adjust only the fingers that are NOT in contact, pulling their tips
+        # toward the nearest object surface point. Already-contacting fingers
+        # are frozen, preserving the grasp achieved during settle.
+        attract_radius = self.settle_attract_radius
+        n_ik_iters = self.settle_attract_steps  # reuse param as IK iteration count
+        if n_ik_iters > 0 and self.has_objects:
+            # Load object mesh for closest-point queries
+            import trimesh as _trimesh
+            obj_trimesh = None
+            for cm in self.character_model:
+                if cm.endswith(".urdf"):
+                    obj_dir = os.path.dirname(os.path.abspath(cm))
+                    for candidate in ["object.obj", "object.ply", "object.stl"]:
+                        mesh_path = os.path.join(obj_dir, candidate)
+                        if os.path.isfile(mesh_path):
+                            obj_trimesh = _trimesh.load(mesh_path, force="mesh", process=False)
+                            break
+                    break
+
+            if obj_trimesh is None:
+                print("[WARN settle_attract] Could not load object mesh — skipping IK attract")
+            else:
+                if self.debug:
+                    print(f"[DBG settle_attract_ik] Loaded object mesh "
+                          f"({len(obj_trimesh.vertices)} verts)")
+
+                # Build finger chain info from skeleton
+                finger_chains = self._build_finger_chains()
+                max_dev_ik = dev_per_step * (n_settle + n_ik_iters)
+
+                skeleton_nodes = self.ref_motion.skeleton.nodes
+
+                # --- Iterative IK-simulate loop ---
+                # Each round: IK pulls fingers toward object surface, then
+                # simulate lets PhysX resolve penetration. Repeating converges
+                # to a state where fingers are in contact but not interpenetrating.
+                n_attract_rounds = 5  # number of IK-simulate rounds
+                ik_iters_schedule = [n_ik_iters] + [max(n_ik_iters // 2, 5)] * (n_attract_rounds - 1)
+
+                for attract_round in range(n_attract_rounds):
+                    cur_ik_iters = ik_iters_schedule[min(attract_round, len(ik_iters_schedule) - 1)]
+
+                    for ei, eid in enumerate(settle_env_ids):
+                        eid_int = eid.item() if hasattr(eid, 'item') else int(eid)
+
+                        # Determine which fingertip links are already in contact
+                        contacting_tips = set()
+                        for chain in finger_chains:
+                            tip_link = chain["link_indices"][-1]
+                            cf = self.contact_force_tensor[eid_int, tip_link, :].abs().max().item()
+                            if cf > 0.5:
+                                contacting_tips.add(tip_link)
+
+                        # Get object transform for closest-point queries
+                        obj_link = self.link_tensor[eid_int, self.n_char_links]
+                        obj_pos_np = obj_link[:3].cpu().numpy().astype(np.float64)
+                        obj_quat_np = obj_link[3:7].cpu().numpy().astype(np.float64)
+                        qx, qy, qz, qw = obj_quat_np
+                        R_obj = np.array([
+                            [1-2*(qy*qy+qz*qz), 2*(qx*qy-qz*qw),   2*(qx*qz+qy*qw)],
+                            [2*(qx*qy+qz*qw),   1-2*(qx*qx+qz*qz), 2*(qy*qz-qx*qw)],
+                            [2*(qx*qz-qy*qw),   2*(qy*qz+qx*qw),   1-2*(qx*qx+qy*qy)],
+                        ], dtype=np.float64)
+
+                        n_ik_applied = 0
+                        for chain in finger_chains:
+                            tip_link = chain["link_indices"][-1]
+                            tip_name = skeleton_nodes[tip_link] if tip_link < len(skeleton_nodes) else f"link{tip_link}"
+                            # Skip fingers already in contact
+                            if tip_link in contacting_tips:
+                                if eid_int == 0 and attract_round == 0:
+                                    print(f"[DBG attract r{attract_round}] {tip_name}: SKIP (already in contact)")
+                                continue
+
+                            # Current tip position (world) — from link_tensor (reflects physics)
+                            tip_pos_w = self.link_tensor[eid_int, tip_link, :3].cpu().numpy().astype(np.float64)
+                            # Closest point on object surface
+                            tip_local = (tip_pos_w - obj_pos_np) @ R_obj
+                            cp_local, dist, _ = obj_trimesh.nearest.on_surface(tip_local.reshape(1, 3))
+
+                            if eid_int == 0:
+                                print(f"[DBG attract r{attract_round}] {tip_name}: "
+                                      f"dist_to_surface={dist[0]:.4f}m, radius={attract_radius:.3f}")
+
+                            if dist[0] > attract_radius or dist[0] < 0.001:
+                                if eid_int == 0:
+                                    reason = "too far" if dist[0] > attract_radius else "already touching"
+                                    print(f"[DBG attract r{attract_round}] {tip_name}: SKIP ({reason})")
+                                continue
+                            target_world = (cp_local[0] @ R_obj.T + obj_pos_np).astype(np.float64)
+
+                            # Run CCD IK for this finger chain
+                            self._ccd_ik_finger(
+                                eid_int, chain, target_world,
+                                settle_ref_joint_pos[ei], max_dev_ik,
+                                n_iters=cur_ik_iters,
+                            )
+                            n_ik_applied += 1
+
+                            if eid_int == 0:
+                                # FK verification after IK
+                                wrist_link = chain["link_indices"][0]
+                                wp = self.link_tensor[eid_int, wrist_link, :3].cpu().numpy().astype(np.float64)
+                                wo = self.link_tensor[eid_int, wrist_link, 3:7].cpu().numpy().astype(np.float64)
+                                jvals_after = self.joint_tensor[eid_int, :, 0].cpu().numpy().astype(np.float64)
+                                fk_pos_after, _ = self._finger_fk(chain, jvals_after, wp, wo)
+                                fk_tip_after = fk_pos_after[3]
+                                dist_after = np.linalg.norm(fk_tip_after - target_world)
+                                print(f"[DBG attract r{attract_round}] {tip_name}: IK done, "
+                                      f"dist_to_target: {dist[0]:.4f}m -> {dist_after:.4f}m")
+
+                        if eid_int == 0 or self.debug:
+                            print(f"[DBG attract r{attract_round}] env={eid_int} "
+                                  f"contacting={len(contacting_tips)}/{len(finger_chains)} "
+                                  f"ik_applied={n_ik_applied}")
+
+                    # Commit IK results and simulate one physics step
+                    for ei, eid in enumerate(settle_env_ids):
+                        self.root_tensor[eid] = settle_ref_root[ei]
+                        self.root_tensor[eid, :, 7:13] = 0.0
+                        self.joint_tensor[eid, :, 1] = 0.0  # zero velocities
+                    self.root_updated_actors.append(self.actor_ids[settle_env_ids].flatten())
+                    self.dof_updated_actors.append(self.actor_ids_having_dofs[settle_env_ids].flatten())
+
+                    if self.root_updated_actors:
+                        actor_ids_t = torch.unique(torch.cat(self.root_updated_actors))
+                        self.gym.set_actor_root_state_tensor_indexed(
+                            self.sim, gymtorch.unwrap_tensor(self.root_tensor),
+                            gymtorch.unwrap_tensor(actor_ids_t), actor_ids_t.numel(),
+                        )
+                        self.root_updated_actors.clear()
+                    if self.dof_updated_actors:
+                        actor_ids_t = torch.unique(torch.cat(self.dof_updated_actors))
+                        self.gym.set_dof_state_tensor_indexed(
+                            self.sim, gymtorch.unwrap_tensor(self.joint_tensor),
+                            gymtorch.unwrap_tensor(actor_ids_t), actor_ids_t.numel(),
+                        )
+                        self.dof_updated_actors.clear()
+
+                    # Set PD target to IK-adjusted values so PD holds the pose
+                    if hasattr(self, 'target_joint_pos'):
+                        for ei, eid in enumerate(settle_env_ids):
+                            self.target_joint_pos[eid] = self.joint_tensor[eid, :, 0] if self.action_tensor is None else self.joint_tensor[eid, self.actuated_dofs, 0]
+                        self.gym.set_dof_position_target_tensor(
+                            self.sim, gymtorch.unwrap_tensor(self.target_joint_pos.contiguous())
+                        )
+
+                    # Simulate — PhysX resolves any penetration from IK
+                    self.gym.simulate(self.sim)
+                    self.gym.fetch_results(self.sim, True)
+                    self._refresh_tensors()
+
+                    # Clamp hand DOFs to stay within allowed deviation
+                    for ei, eid in enumerate(settle_env_ids):
+                        for di in hand_dof_set:
+                            ref_val = settle_ref_joint_pos[ei, di]
+                            cur_val = self.joint_tensor[eid, di, 0]
+                            self.joint_tensor[eid, di, 0] = torch.clamp(
+                                cur_val, ref_val - max_dev_ik, ref_val + max_dev_ik)
+
+                    if _dump_steps:
+                        self._dump_settle_step_image(0, _step_dump_dir, "attract", attract_round)
+
+        # --- Post-settle penetration diagnostics (before collecting deltas) ---
+        # At this point link_tensor reflects the last simulate() result
+        self._log_post_settle_penetration(settle_env_ids)
+
+        # --- Record adhesion anchors (方案B) ---
+        # Detect hand-object contacts and record anchor points in object local frame.
+        # During simulation, spring forces will pull these hand links toward their anchors.
+        if self.settle_adhesion_kp > 0 and self.has_objects:
+            self._record_adhesion_anchors(settle_env_ids)
+
         # After settling: collect hand DOF deltas and cache them
         settled_hand_deltas = {}  # ei → {di: delta}
         for ei, eid in enumerate(settle_env_ids):
@@ -522,13 +721,18 @@ class Env:
                     deltas[di] = delta
             settled_hand_deltas[ei] = deltas
 
-        # Write to cache
+        # Write to cache (including adhesion data if available)
         for ei, eid in enumerate(settle_env_ids):
             eid_np = eid.item() if hasattr(eid, 'item') else int(eid)
             mid = int(self.tracking_motion_ids[eid_np])
             mt = round(float(self.tracking_motion_times[eid_np]), 6)
             cache_key = (mid, mt)
-            self._settle_cache[cache_key] = settled_hand_deltas[ei]
+            cache_entry = {
+                'deltas': settled_hand_deltas[ei],
+                'adhesion_mask': self.adhesion_mask[eid_np].cpu().clone(),
+                'adhesion_anchor_local': self.adhesion_anchor_local[eid_np].cpu().clone(),
+            }
+            self._settle_cache[cache_key] = cache_entry
 
         # Reset full state to reference, then apply settled hand DOF values
         for ei, eid in enumerate(settle_env_ids):
@@ -566,6 +770,245 @@ class Env:
         if self.init_settle_dump_dir and 0 in env_ids:
             self._dump_init_settle_images(0)
 
+    def _log_post_settle_penetration(self, settle_env_ids):
+        """Log penetration info after settle: which hand links are inside the object mesh.
+
+        Uses trimesh to check whether each hand link's world position is inside
+        the object mesh.  Also reports PhysX contact force for each hand link.
+        Only logs for env 0 (or first env in settle_env_ids).
+        """
+        if not self.has_objects:
+            return
+
+        # Load object mesh
+        import trimesh as _trimesh
+        obj_trimesh = None
+        for cm in self.character_model:
+            if cm.endswith(".urdf"):
+                obj_dir = os.path.dirname(os.path.abspath(cm))
+                for candidate in ["object.obj", "object.ply", "object.stl"]:
+                    mesh_path = os.path.join(obj_dir, candidate)
+                    if os.path.isfile(mesh_path):
+                        obj_trimesh = _trimesh.load(mesh_path, force="mesh", process=False)
+                        break
+                break
+        if obj_trimesh is None:
+            print("[WARN _log_post_settle_penetration] Could not load object mesh")
+            return
+
+        skeleton_nodes = self.ref_motion.skeleton.nodes
+        hand_idx = self.hand_link_indices  # list of link indices
+
+        # Only log env 0 (or first settle env)
+        eid_int = settle_env_ids[0].item() if hasattr(settle_env_ids[0], 'item') else int(settle_env_ids[0])
+
+        # Object transform
+        obj_link = self.link_tensor[eid_int, self.n_char_links]
+        obj_pos = obj_link[:3].cpu().numpy().astype(np.float64)
+        obj_quat = obj_link[3:7].cpu().numpy().astype(np.float64)
+        qx, qy, qz, qw = obj_quat
+        R_obj = np.array([
+            [1 - 2*(qy*qy + qz*qz), 2*(qx*qy - qz*qw),   2*(qx*qz + qy*qw)],
+            [2*(qx*qy + qz*qw),     1 - 2*(qx*qx + qz*qz), 2*(qy*qz - qx*qw)],
+            [2*(qx*qz - qy*qw),     2*(qy*qz + qx*qw),     1 - 2*(qx*qx + qy*qy)],
+        ], dtype=np.float64)
+
+        # Gather hand link world positions
+        hand_positions = self.link_tensor[eid_int, hand_idx, :3].cpu().numpy().astype(np.float64)  # (n_hand, 3)
+
+        # Transform to object local space
+        hand_local = (hand_positions - obj_pos) @ R_obj  # (n_hand, 3)
+
+        # Check inside/outside using trimesh
+        # nearest.on_surface gives distance; contains checks inside/outside
+        try:
+            inside_mask = obj_trimesh.contains(hand_local)  # (n_hand,) bool
+        except Exception:
+            # Fallback: use signed distance via nearest + ray
+            inside_mask = np.zeros(len(hand_idx), dtype=bool)
+            cp_local, dists, _ = obj_trimesh.nearest.on_surface(hand_local)
+            # Simple heuristic: if link is very close to surface, may be penetrating
+            # This is less reliable but works as fallback
+            for i in range(len(hand_idx)):
+                if dists[i] < 0.005:
+                    inside_mask[i] = True
+
+        # Also get surface distances for all links
+        _, surf_dists, _ = obj_trimesh.nearest.on_surface(hand_local)
+
+        # Contact forces
+        hand_forces = self.contact_force_tensor[eid_int, hand_idx, :].cpu().numpy()  # (n_hand, 3)
+        force_mags = np.linalg.norm(hand_forces, axis=-1)  # (n_hand,)
+
+        # Build link name lookup
+        link_names = []
+        for li in hand_idx:
+            if li < len(skeleton_nodes):
+                link_names.append(skeleton_nodes[li])
+            else:
+                link_names.append(f"link{li}")
+
+        # Log results
+        n_penetrating = int(inside_mask.sum())
+        n_contact_force = int((force_mags > 0.5).sum())
+        print(f"\n{'='*70}")
+        print(f"[POST-SETTLE PENETRATION] env={eid_int}")
+        print(f"  Total hand links: {len(hand_idx)}")
+        print(f"  Penetrating (inside mesh): {n_penetrating}")
+        print(f"  Has contact force (>0.5N): {n_contact_force}")
+        print(f"  {'Link Name':<25s} {'Penetrate':>9s} {'SurfDist':>9s} {'Force(N)':>9s}")
+        print(f"  {'-'*25} {'-'*9} {'-'*9} {'-'*9}")
+
+        for i, li in enumerate(hand_idx):
+            pen_str = "YES" if inside_mask[i] else "no"
+            force_str = f"{force_mags[i]:.2f}" if force_mags[i] > 0.1 else "-"
+            print(f"  {link_names[i]:<25s} {pen_str:>9s} {surf_dists[i]:>9.4f} {force_str:>9s}")
+
+        if n_penetrating > 0:
+            pen_names = [link_names[i] for i in range(len(hand_idx)) if inside_mask[i]]
+            pen_dists = [surf_dists[i] for i in range(len(hand_idx)) if inside_mask[i]]
+            print(f"\n  ** Penetrating links: {pen_names}")
+            print(f"  ** Penetration depths (dist to surface): "
+                  f"max={max(pen_dists):.4f}m, mean={sum(pen_dists)/len(pen_dists):.4f}m")
+        else:
+            print(f"\n  ** No penetration detected!")
+        print(f"{'='*70}\n")
+
+    def _record_adhesion_anchors(self, settle_env_ids):
+        """Record hand-object contact anchors after settle for adhesion forces.
+
+        For each hand link that is in contact with the object (has PhysX contact
+        force AND is close to object), record its position in the object's local
+        coordinate frame as an "anchor". During simulation, a spring force will
+        pull the hand link toward this anchor point on the object.
+        """
+        hand_idx = self.hand_link_indices  # list of link indices
+        hand_idx_t = torch.tensor(hand_idx, dtype=torch.long, device=self.device)
+
+        for eid in settle_env_ids:
+            eid_int = eid.item() if hasattr(eid, 'item') else int(eid)
+
+            # Object pose
+            obj_pos = self.link_tensor[eid_int, self.n_char_links, :3]   # (3,)
+            obj_quat = self.link_tensor[eid_int, self.n_char_links, 3:7] # (4,) xyzw
+
+            # Hand link positions
+            hand_pos = self.link_tensor[eid_int, hand_idx_t, :3]  # (n_hand, 3)
+
+            # Contact force check — sufficient to determine contact.
+            # (Proximity check removed: dist-to-center is unreliable for large objects.)
+            hand_forces = self.contact_force_tensor[eid_int, hand_idx_t, :]  # (n_hand, 3)
+            contact = hand_forces.abs().max(dim=-1).values > 0.5  # (n_hand,)
+
+            # Transform hand positions to object local frame
+            # Inverse rotation: R_obj^T * (hand_pos - obj_pos)
+            qx, qy, qz, qw = obj_quat
+            # Rotation matrix from quaternion (xyzw convention)
+            R_obj = torch.stack([
+                torch.stack([1-2*(qy*qy+qz*qz), 2*(qx*qy-qz*qw),   2*(qx*qz+qy*qw)]),
+                torch.stack([2*(qx*qy+qz*qw),   1-2*(qx*qx+qz*qz), 2*(qy*qz-qx*qw)]),
+                torch.stack([2*(qx*qz-qy*qw),   2*(qy*qz+qx*qw),   1-2*(qx*qx+qy*qy)]),
+            ])  # (3, 3)
+            # Object local coords: R_obj^T @ (hand_pos - obj_pos)
+            hand_local = (hand_pos - obj_pos.unsqueeze(0)) @ R_obj  # (n_hand, 3)
+
+            self.adhesion_mask[eid_int] = contact
+            self.adhesion_anchor_local[eid_int] = hand_local
+
+            # Print adhesion summary (env 0 only — settle result is shared)
+            if eid_int == 0:
+                n_anchored = contact.sum().item()
+                skeleton_nodes = self.ref_motion.skeleton.nodes
+                anchor_names = []
+                for i, li in enumerate(hand_idx):
+                    if contact[i]:
+                        name = skeleton_nodes[li] if li < len(skeleton_nodes) else f"link{li}"
+                        f_mag = hand_forces[i].norm().item()
+                        anchor_names.append((name, f_mag))
+                print(f"[ADHESION] anchored {n_anchored}/{len(hand_idx)} hand links")
+                if anchor_names:
+                    print(f"[ADHESION]   anchored body parts:")
+                    for name, f_mag in anchor_names:
+                        print(f"[ADHESION]     {name:<25s}  force={f_mag:.2f}N")
+
+    def _apply_adhesion_force(self):
+        """Apply spring forces pulling anchored hand links toward their object-local anchors.
+
+        For each env and each anchored hand link:
+            F = Kp * (anchor_world_pos - hand_link_pos)
+
+        The anchor world position is computed by transforming the stored local anchor
+        through the current object transform. This means the force "sticks" the hand
+        to the object even as it moves.
+
+        Forces are applied via gym.apply_rigid_body_force_tensors (additive with
+        any object reference forces already written to rb_force_tensor).
+        """
+        kp = self.settle_adhesion_kp
+        if kp <= 0:
+            return
+
+        hand_idx = self.hand_link_indices
+        hand_idx_t = torch.tensor(hand_idx, dtype=torch.long, device=self.device)
+        n_envs = len(self.envs)
+
+        # Check if any env has adhesion active
+        if not self.adhesion_mask.any():
+            return
+
+        # Object poses: (N, 3) position, (N, 4) quaternion
+        obj_pos = self.link_tensor[:, self.n_char_links, :3]    # (N, 3)
+        obj_quat = self.link_tensor[:, self.n_char_links, 3:7]  # (N, 4) xyzw
+
+        # Build rotation matrices for all envs
+        qx = obj_quat[:, 0]
+        qy = obj_quat[:, 1]
+        qz = obj_quat[:, 2]
+        qw = obj_quat[:, 3]
+        # R_obj: (N, 3, 3)
+        R_obj = torch.stack([
+            torch.stack([1-2*(qy*qy+qz*qz), 2*(qx*qy-qz*qw),   2*(qx*qz+qy*qw)], dim=-1),
+            torch.stack([2*(qx*qy+qz*qw),   1-2*(qx*qx+qz*qz), 2*(qy*qz-qx*qw)], dim=-1),
+            torch.stack([2*(qx*qz-qy*qw),   2*(qy*qz+qx*qw),   1-2*(qx*qx+qy*qy)], dim=-1),
+        ], dim=1)  # (N, 3, 3)
+
+        # Anchor world positions: R_obj @ anchor_local + obj_pos
+        # adhesion_anchor_local: (N, n_hand, 3)
+        # R_obj: (N, 3, 3), we need (N, n_hand, 3) @ (N, 3, 3)^T = anchor_local @ R_obj^T
+        anchor_world = torch.bmm(
+            self.adhesion_anchor_local, R_obj.transpose(1, 2)
+        ) + obj_pos.unsqueeze(1)  # (N, n_hand, 3)
+
+        # Current hand link positions
+        hand_pos = self.link_tensor[:, hand_idx_t, :3]  # (N, n_hand, 3)
+
+        # Spring force: F = kp * (anchor - current)
+        force = kp * (anchor_world - hand_pos)  # (N, n_hand, 3)
+
+        # Zero out forces for non-anchored links
+        force = force * self.adhesion_mask.unsqueeze(-1).float()  # (N, n_hand, 3)
+
+        # Write forces into rb_force_tensor
+        # rb_force_tensor is flattened: (N * n_links_per_env, 3)
+        # For hand link i in env e: body_index = e * n_links_per_env + hand_idx[i]
+        env_indices = torch.arange(n_envs, device=self.device).unsqueeze(1)  # (N, 1)
+        body_indices = env_indices * self.n_links_per_env + hand_idx_t.unsqueeze(0)  # (N, n_hand)
+
+        # Add to existing force tensor (don't zero — may have obj_ref forces)
+        self.rb_force_tensor[body_indices.flatten()] += force.reshape(-1, 3)
+
+        # Debug log
+        if self.debug:
+            _lt = self.lifetime[0].item()
+            if _lt < 10 or _lt % 50 == 0:
+                n_active = self.adhesion_mask[0].sum().item()
+                if n_active > 0:
+                    f_norm = force[0][self.adhesion_mask[0]].norm(dim=-1)
+                    print(f"[DBG adhesion] life={_lt} kp={kp:.1f} "
+                          f"n_anchored={n_active} "
+                          f"force: max={f_norm.max().item():.2f}N "
+                          f"mean={f_norm.mean().item():.2f}N")
+
     def _get_hand_dof_indices(self):
         """Get the set of DOF indices (in joint_tensor) that belong to hand links."""
         if not hasattr(self, 'ref_motion') or self.ref_motion is None:
@@ -583,6 +1026,385 @@ class Env:
                         result.add(pos_in_tensor)
                     break
         return result
+
+    def _build_finger_chains(self):
+        """Build per-finger kinematic chains from the skeleton.
+
+        Each chain: wrist -> joint1 -> joint2 -> joint3 (tip).
+        Returns a list of dicts, one per finger, containing:
+          - "link_indices": [wrist_link_id, j1, j2, j3] (skeleton node indices)
+          - "dof_indices": list of (pos_in_joint_tensor,) for each joint in chain
+                           (3 DOFs per joint, only for j1/j2/j3, not wrist)
+          - "skel_trans": rest-pose translation offsets for each node in chain
+          - "skel_rot": rest-pose pre-rotations for each node in chain
+        """
+        if hasattr(self, '_finger_chains_cache'):
+            return self._finger_chains_cache
+
+        skeleton = self.ref_motion.skeleton
+        nodes = skeleton.nodes
+        parents = skeleton.parents
+
+        # Finger tip names (3rd joint of each finger)
+        finger_tips = []
+        for side in ("L_", "R_"):
+            for finger in ("Index3", "Middle3", "Ring3", "Pinky3", "Thumb3"):
+                name = side + finger
+                if name in nodes:
+                    finger_tips.append(name)
+
+        # Build DOF lookup: link_id -> list of (pos_in_joint_tensor, global_dof_idx)
+        dof_entries = skeleton.dofs
+        selected_dofs = self.ref_motion.dofs
+        gdof_to_pos = {}
+        for pos_in_tensor, gdof_idx in enumerate(selected_dofs):
+            gdof_to_pos[gdof_idx] = pos_in_tensor
+        link_to_dof_positions = {}
+        for dof_entry in dof_entries:
+            name, link_id, gdof_idx, lo, hi = dof_entry
+            if gdof_idx in gdof_to_pos:
+                link_to_dof_positions.setdefault(link_id, []).append(gdof_to_pos[gdof_idx])
+
+        chains = []
+        for tip_name in finger_tips:
+            tip_idx = nodes.index(tip_name)
+            # Walk up to wrist (3 joints: tip, mid, base, then wrist as anchor)
+            chain_links = [tip_idx]
+            cur = tip_idx
+            while len(chain_links) < 4:
+                cur = parents[cur]
+                if cur < 0:
+                    break
+                chain_links.append(cur)
+            chain_links.reverse()  # [wrist, base, mid, tip]
+
+            if len(chain_links) != 4:
+                continue
+
+            # Collect DOF positions for each joint (skip wrist — index 0)
+            dof_indices = []
+            for li in chain_links[1:]:  # base, mid, tip joints
+                dofs_for_link = sorted(link_to_dof_positions.get(li, []))
+                dof_indices.append(dofs_for_link)
+
+            # Skeleton rest-pose transforms
+            skel_trans = [skeleton.trans[li].cpu().numpy().astype(np.float64)
+                          for li in chain_links]
+            skel_rot = [skeleton.rot[li].cpu().numpy().astype(np.float64)
+                        for li in chain_links]
+
+            chains.append({
+                "link_indices": chain_links,
+                "dof_indices": dof_indices,
+                "skel_trans": skel_trans,
+                "skel_rot": skel_rot,
+            })
+
+        self._finger_chains_cache = chains
+        if self.debug:
+            print(f"[DBG _build_finger_chains] Built {len(chains)} finger chains")
+        return chains
+
+    def _finger_fk(self, chain, joint_dofs, parent_pos, parent_orient):
+        """Forward kinematics for a single finger chain.
+
+        Args:
+            chain: dict from _build_finger_chains
+            joint_dofs: current DOF values, numpy array shape (n_dofs_total,)
+            parent_pos: wrist world position, numpy (3,)
+            parent_orient: wrist world orientation quaternion (xyzw), numpy (4,)
+
+        Returns:
+            positions: list of 4 world positions [wrist, j1, j2, j3(tip)]
+            orients: list of 4 world orientation quaternions
+        """
+        def _qmul(q0, q1):
+            """Quaternion multiply (xyzw convention)."""
+            x0, y0, z0, w0 = q0
+            x1, y1, z1, w1 = q1
+            w = w0*w1 - x0*x1 - y0*y1 - z0*z1
+            x = w0*x1 + x0*w1 + y0*z1 - z0*y1
+            y = w0*y1 - x0*z1 + y0*w1 + z0*x1
+            z = w0*z1 + x0*y1 - y0*x1 + z0*w1
+            q = np.array([x, y, z, w], dtype=np.float64)
+            q /= np.linalg.norm(q)
+            if q[3] < 0:
+                q = -q
+            return q
+
+        def _rotpoint(q, v):
+            """Rotate vector v by quaternion q (xyzw)."""
+            qr = q[3]
+            qv = q[:3]
+            t = 2.0 * np.cross(qv, v)
+            return v + qr * t + np.cross(qv, t)
+
+        def _expmap2quat(ev):
+            """Expmap (3,) -> quaternion (xyzw)."""
+            angle = np.linalg.norm(ev)
+            if angle < 1e-8:
+                return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+            axis = ev / angle
+            ha = angle / 2.0
+            xyz = axis * np.sin(ha)
+            w = np.cos(ha)
+            q = np.array([xyz[0], xyz[1], xyz[2], w], dtype=np.float64)
+            q /= np.linalg.norm(q)
+            if q[3] < 0:
+                q = -q
+            return q
+
+        positions = [parent_pos.copy()]
+        orients = [parent_orient.copy()]
+
+        # chain: [wrist, base, mid, tip]
+        # dof_indices: [[base_dofs], [mid_dofs], [tip_dofs]]
+        for ji in range(3):  # base, mid, tip
+            skel_rot_q = chain["skel_rot"][ji + 1]
+            skel_trans_v = chain["skel_trans"][ji + 1]
+            dof_pos_list = chain["dof_indices"][ji]
+
+            # Build local rotation from DOFs (expmap)
+            if len(dof_pos_list) == 3:
+                ev = np.array([joint_dofs[d] for d in dof_pos_list], dtype=np.float64)
+                local_q = _expmap2quat(ev)
+            else:
+                local_q = np.array([0., 0., 0., 1.], dtype=np.float64)
+
+            # FK: orient = parent_orient * skel_rot * local_q
+            q_pre = _qmul(orients[-1], skel_rot_q)
+            orient_new = _qmul(q_pre, local_q)
+            # pos = parent_pos + parent_orient * (local_p + skel_trans)
+            # local_p is 0 for fingers (no translation joint)
+            pos_new = positions[-1] + _rotpoint(orients[-1], skel_trans_v)
+
+            positions.append(pos_new)
+            orients.append(orient_new)
+
+        return positions, orients
+
+    def _ccd_ik_finger(self, eid, chain, target_world, ref_joint_pos, max_dev, n_iters=10):
+        """CCD IK: adjust finger DOFs to bring tip toward target_world.
+
+        Modifies self.joint_tensor[eid] in place for the finger's DOFs.
+        Respects max_dev clamp relative to ref_joint_pos.
+
+        Args:
+            eid: environment index
+            chain: finger chain dict from _build_finger_chains
+            target_world: (3,) numpy target position in world coords
+            ref_joint_pos: (n_dofs,) tensor, reference DOF values for clamping
+            max_dev: max angular deviation (rad) from ref for each DOF
+            n_iters: number of CCD iterations
+        """
+        target = np.array(target_world, dtype=np.float64)
+
+        # Wrist (anchor) transform from link_tensor
+        wrist_link = chain["link_indices"][0]
+        wrist_pos = self.link_tensor[eid, wrist_link, :3].cpu().numpy().astype(np.float64)
+        wrist_orient = self.link_tensor[eid, wrist_link, 3:7].cpu().numpy().astype(np.float64)
+
+        # Current DOF values (copy to numpy for manipulation)
+        all_dof_positions = []
+        for ji in range(3):
+            for d in chain["dof_indices"][ji]:
+                all_dof_positions.append(d)
+
+        joint_vals = self.joint_tensor[eid, :, 0].cpu().numpy().astype(np.float64).copy()
+        ref_vals = ref_joint_pos.cpu().numpy().astype(np.float64)
+
+        for iteration in range(n_iters):
+            # Process joints from tip to base (CCD order)
+            for ji in reversed(range(3)):  # tip(2), mid(1), base(0)
+                dof_list = chain["dof_indices"][ji]
+                if len(dof_list) != 3:
+                    continue
+
+                # FK with current DOFs to get tip position and joint position
+                positions, orients = self._finger_fk(
+                    chain, joint_vals, wrist_pos, wrist_orient)
+                tip_pos = positions[3]  # tip world position
+                joint_pos_w = positions[ji + 1]  # this joint's world position
+
+                # Vector from joint to tip and joint to target
+                v_tip = tip_pos - joint_pos_w
+                v_target = target - joint_pos_w
+
+                v_tip_norm = np.linalg.norm(v_tip)
+                v_target_norm = np.linalg.norm(v_target)
+                if v_tip_norm < 1e-8 or v_target_norm < 1e-8:
+                    continue
+
+                v_tip = v_tip / v_tip_norm
+                v_target = v_target / v_target_norm
+
+                # Rotation axis and angle to align v_tip with v_target
+                axis = np.cross(v_tip, v_target)
+                axis_norm = np.linalg.norm(axis)
+                dot = np.clip(np.dot(v_tip, v_target), -1.0, 1.0)
+                angle = np.arctan2(axis_norm, dot)
+
+                if axis_norm < 1e-8 or abs(angle) < 1e-6:
+                    continue
+                axis = axis / axis_norm
+
+                # Convert world-space rotation to local joint space.
+                # FK: orient[ji+1] = q_pre * local_q
+                #   where q_pre = orients[ji] * skel_rot[ji+1]
+                # We want: q_pre * local_q_new = dq_world * q_pre * local_q
+                # => local_q_new = (q_pre^-1 * dq_world * q_pre) * local_q
+
+                def _rotpoint_np(q, v):
+                    qr = q[3]; qv = q[:3]
+                    t = 2.0 * np.cross(qv, v)
+                    return v + qr * t + np.cross(qv, t)
+
+                def _qmul_np(q0, q1):
+                    x0, y0, z0, w0 = q0
+                    x1, y1, z1, w1 = q1
+                    w = w0*w1 - x0*x1 - y0*y1 - z0*z1
+                    x = w0*x1 + x0*w1 + y0*z1 - z0*y1
+                    y = w0*y1 - x0*z1 + y0*w1 + z0*x1
+                    z = w0*z1 + x0*y1 - y0*x1 + z0*w1
+                    q = np.array([x, y, z, w], dtype=np.float64)
+                    n = np.linalg.norm(q)
+                    if n > 1e-12:
+                        q /= n
+                    if q[3] < 0:
+                        q = -q
+                    return q
+
+                def _qinv_np(q):
+                    return np.array([-q[0], -q[1], -q[2], q[3]], dtype=np.float64)
+
+                def _expmap2quat_np(ev):
+                    a = np.linalg.norm(ev)
+                    if a < 1e-8:
+                        return np.array([0., 0., 0., 1.], dtype=np.float64)
+                    ax = ev / a
+                    ha = a / 2.0
+                    q = np.array([ax[0]*np.sin(ha), ax[1]*np.sin(ha),
+                                  ax[2]*np.sin(ha), np.cos(ha)], dtype=np.float64)
+                    if q[3] < 0:
+                        q = -q
+                    return q / np.linalg.norm(q)
+
+                def _quat2expmap_np(q):
+                    q = q.copy()
+                    if q[3] < 0:
+                        q = -q
+                    w = np.clip(q[3], -1.0, 1.0)
+                    sin_ha = np.sqrt(q[0]**2 + q[1]**2 + q[2]**2)
+                    if sin_ha < 1e-8:
+                        return np.zeros(3, dtype=np.float64)
+                    angle = 2.0 * np.arctan2(sin_ha, w)
+                    # Wrap to [-pi, pi]
+                    angle = np.arctan2(np.sin(angle), np.cos(angle))
+                    ax = q[:3] / sin_ha
+                    return ax * angle
+
+                # Damped angle (0.5 factor for CCD stability)
+                damped_angle = angle * 0.5
+
+                # Build dq_world from (axis, damped_angle) in world space
+                ha = damped_angle / 2.0
+                dq_world = np.array([axis[0]*np.sin(ha), axis[1]*np.sin(ha),
+                                     axis[2]*np.sin(ha), np.cos(ha)], dtype=np.float64)
+
+                # q_pre = parent_orient * skel_rot  (orientation before local_q)
+                skel_rot_q = chain["skel_rot"][ji + 1]
+                q_pre = _qmul_np(orients[ji], skel_rot_q)  # orients[ji] = parent orient
+
+                # dq_local = q_pre^-1 * dq_world * q_pre
+                q_pre_inv = _qinv_np(q_pre)
+                dq_local = _qmul_np(_qmul_np(q_pre_inv, dq_world), q_pre)
+
+                # Current local_q from DOFs
+                ev = np.array([joint_vals[d] for d in dof_list], dtype=np.float64)
+                local_q_old = _expmap2quat_np(ev)
+
+                # new local_q = dq_local * local_q_old
+                local_q_new = _qmul_np(dq_local, local_q_old)
+
+                # Convert back to expmap
+                new_ev = _quat2expmap_np(local_q_new)
+
+                # Clamp to max_dev from reference
+                for k, d in enumerate(dof_list):
+                    lo = ref_vals[d] - max_dev
+                    hi = ref_vals[d] + max_dev
+                    new_ev[k] = np.clip(new_ev[k], lo, hi)
+
+                # Also clamp to joint limits (±π)
+                new_ev = np.clip(new_ev, -np.pi, np.pi)
+
+                # Write back
+                for k, d in enumerate(dof_list):
+                    joint_vals[d] = new_ev[k]
+
+        # Write final DOF values back to joint_tensor
+        for ji in range(3):
+            for d in chain["dof_indices"][ji]:
+                self.joint_tensor[eid, d, 0] = float(joint_vals[d])
+
+    def _dump_settle_step_image(self, env_id, dump_dir, phase, step):
+        """Export per-step images during settle/attract for debugging.
+
+        Args:
+            env_id: environment index to render.
+            dump_dir: directory to save images.
+            phase: "settle" or "attract".
+            step: step index (-1 for initial state).
+        """
+        import os
+        from PIL import Image
+
+        cam_props = gymapi.CameraProperties()
+        cam_props.width = 960
+        cam_props.height = 720
+        cam_props.enable_tensors = False
+
+        link_pos = self.link_tensor[env_id].cpu()
+
+        lw_pos = link_pos[self.left_wrist_links[0], :3].numpy() if self.left_wrist_links else link_pos[0, :3].numpy()
+        rw_pos = link_pos[self.right_wrist_links[0], :3].numpy() if self.right_wrist_links else link_pos[0, :3].numpy()
+        obj_pos = link_pos[self.n_char_links, :3].numpy() if self.has_objects else link_pos[0, :3].numpy()
+
+        # Zoom in: center closer to wrist (70% wrist, 30% object), smaller camera offset
+        lh_center = 0.7 * lw_pos + 0.3 * obj_pos
+        rh_center = 0.7 * rw_pos + 0.3 * obj_pos
+        views = [
+            ("left_front",  lh_center, [0.0, 0.15, 0.35]),
+            ("left_side",   lh_center, [0.35, 0.15, 0.0]),
+            ("left_top",    lh_center, [0.0, 0.35, 0.10]),
+            ("right_front", rh_center, [0.0, 0.15, 0.35]),
+            ("right_side",  rh_center, [-0.35, 0.15, 0.0]),
+            ("right_top",   rh_center, [0.0, 0.35, 0.10]),
+        ]
+
+        self.gym.step_graphics(self.sim)
+
+        step_label = f"{step:03d}" if step >= 0 else "init"
+        for name, center, offset in views:
+            cam = self.gym.create_camera_sensor(self.envs[env_id], cam_props)
+            target = gymapi.Vec3(float(center[0]), float(center[1]), float(center[2]))
+            cam_pos = gymapi.Vec3(
+                float(center[0] + offset[0]),
+                float(center[1] + offset[1]),
+                float(center[2] + offset[2]),
+            )
+            self.gym.set_camera_location(cam, self.envs[env_id], cam_pos, target)
+            self.gym.render_all_camera_sensors(self.sim)
+
+            img_buf = self.gym.get_camera_image(
+                self.sim, self.envs[env_id], cam, gymapi.IMAGE_COLOR
+            )
+            img = np.frombuffer(img_buf, dtype=np.uint8).reshape(
+                cam_props.height, cam_props.width, 4
+            )[:, :, :3]
+
+            fpath = os.path.join(dump_dir, f"{phase}_{step_label}_{name}.png")
+            Image.fromarray(img).save(fpath)
 
     def _dump_init_settle_images(self, env_id):
         """Export close-up images of left/right hand vs object after init settle."""
@@ -673,9 +1495,24 @@ class Env:
                     gymtorch.unwrap_tensor(actor_ids), actor_ids.numel(),
                 )
             self.dof_updated_actors.clear()
-        # Apply object reference PD force (dynamic object with curriculum)
+        # Apply external forces (object reference PD + adhesion)
+        _need_forces = False
+        # Always zero force tensors before accumulating
+        self.rb_force_tensor.zero_()
+        self.rb_torque_tensor.zero_()
         if self.dynamic_object and self.obj_ref_kp > 0 and self.has_objects and hasattr(self, 'target_link_tensor'):
             self._apply_object_ref_force()
+            _need_forces = True
+        if self.settle_adhesion_kp > 0 and self.has_objects:
+            self._apply_adhesion_force()
+            _need_forces = True
+        if _need_forces:
+            self.gym.apply_rigid_body_force_tensors(
+                self.sim,
+                gymtorch.unwrap_tensor(self.rb_force_tensor),
+                gymtorch.unwrap_tensor(self.rb_torque_tensor),
+                gymapi.ENV_SPACE,
+            )
         for _ in range(self.frameskip):
             self.gym.simulate(self.sim)
         self.simulation_step += 1
@@ -928,6 +1765,17 @@ class TrackingHumanoid(Env):
             (n_envs, n_hand), dtype=torch.bool, device=self.device
         )
 
+        # Settle adhesion (方案B): after settle, anchor contacting hand links
+        # to the object surface and apply spring forces during simulation.
+        # adhesion_mask: (n_envs, n_hand) — True if link is anchored
+        # adhesion_anchor_local: (n_envs, n_hand, 3) — anchor point in object local frame
+        self.adhesion_mask = torch.zeros(
+            (n_envs, n_hand), dtype=torch.bool, device=self.device
+        )
+        self.adhesion_anchor_local = torch.zeros(
+            (n_envs, n_hand, 3), dtype=torch.float32, device=self.device
+        )
+
         # Contactable links for termination
         if self.contactable_links_cfg:
             contact = np.full((n_envs, n_links), 0.2)
@@ -1153,8 +2001,6 @@ class TrackingHumanoid(Env):
         # Orientation gains: default to 10% of position gains if not set
         kp_o = self.obj_ref_kp_orient if self.obj_ref_kp_orient is not None else kp * 0.1
         kd_o = self.obj_ref_kd_orient if self.obj_ref_kd_orient is not None else kd * 0.1
-        self.rb_force_tensor.zero_()
-        self.rb_torque_tensor.zero_()
 
         for obj_link_idx in self.object_root_indices:
             # Current object state from link_tensor
@@ -1182,13 +2028,6 @@ class TrackingHumanoid(Env):
             body_indices = torch.arange(n, device=self.device) * self.n_links_per_env + obj_link_idx
             self.rb_force_tensor[body_indices] = force
             self.rb_torque_tensor[body_indices] = torque
-
-        self.gym.apply_rigid_body_force_tensors(
-            self.sim,
-            gymtorch.unwrap_tensor(self.rb_force_tensor),
-            gymtorch.unwrap_tensor(self.rb_torque_tensor),
-            gymapi.ENV_SPACE,
-        )
 
         # Debug log
         if self.debug:
