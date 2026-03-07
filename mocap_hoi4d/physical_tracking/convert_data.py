@@ -164,6 +164,8 @@ def convert(
     object_name: str = "object",
     fps: int = 30,
     smpl_model_path: str | None = None,
+    l_leg_freeze_until_frame: int = 0,
+    r_leg_freeze_until_frame: int = 0,
 ) -> dict:
     """Convert SMPLX params + object poses to ref_motion JSON format."""
     n_frames = min(len(smpl_params["transl"]), len(obj_poses))
@@ -188,6 +190,22 @@ def convert(
 
         # --- Body joints ---
         body_pose = smpl_params["body_pose"][fi].reshape(21, 3)
+        # HACK: freeze entire left leg to frame-N pose for frames 0..N-1.
+        # Left leg joints: L_Hip(0), L_Knee(3), L_Ankle(6), L_Toe(9)
+        _L_LEG_INDICES = [0, 3, 6, 9]
+        if l_leg_freeze_until_frame > 0 and fi < l_leg_freeze_until_frame:
+            src_frame = min(l_leg_freeze_until_frame, n_frames - 1)
+            src_pose = smpl_params["body_pose"][src_frame].reshape(21, 3)
+            for _li in _L_LEG_INDICES:
+                body_pose[_li] = src_pose[_li]
+        # HACK: freeze entire right leg to frame-N pose for frames 0..N-1.
+        # Right leg joints: R_Hip(1), R_Knee(4), R_Ankle(7), R_Toe(10)
+        _R_LEG_INDICES = [1, 4, 7, 10]
+        if r_leg_freeze_until_frame > 0 and fi < r_leg_freeze_until_frame:
+            src_frame = min(r_leg_freeze_until_frame, n_frames - 1)
+            src_pose = smpl_params["body_pose"][src_frame].reshape(21, 3)
+            for _ri in _R_LEG_INDICES:
+                body_pose[_ri] = src_pose[_ri]
         for jidx, jname in enumerate(SMPLX_BODY_JOINT_NAMES):
             if jname in skeleton_nodes:
                 frame[jname] = aa_to_quat_xyzw(body_pose[jidx])

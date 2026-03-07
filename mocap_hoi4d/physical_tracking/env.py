@@ -66,6 +66,8 @@ class Env:
         self.obj_ref_kp_orient = kwargs.pop("obj_ref_kp_orient", None)  # None → auto
         self.obj_ref_kd_orient = kwargs.pop("obj_ref_kd_orient", None)  # None → auto
         self.obj_term_threshold = kwargs.pop("obj_term_threshold", 0.0)
+        self.obj_reward_term_threshold = kwargs.pop("obj_reward_term_threshold", 0.0)
+        self.obj_reward_term_steps = kwargs.pop("obj_reward_term_steps", 5)
         self.contact_reward_weight = kwargs.pop("contact_reward_weight", 0.0)
         self.contact_warmup_steps = kwargs.pop("contact_warmup_steps", 3)
         self.max_depenetration_velocity = kwargs.pop("max_depenetration_velocity", 10.0)
@@ -361,6 +363,7 @@ class Env:
         self.lifetime[env_ids] = 0
         self.init_contact_mask[env_ids] = False
         self.adhesion_mask[env_ids] = False
+        self._obj_low_count[env_ids] = 0
 
         # === DEBUG LOG ===
         if self.debug and 0 in env_ids:
@@ -1831,6 +1834,9 @@ class TrackingHumanoid(Env):
         self.close_to_obj = torch.zeros(n_envs, dtype=torch.bool, device=self.device)
         self.r_eo = torch.ones(n_envs, device=self.device)
         self.r_ep = torch.ones(n_envs, device=self.device)
+        self.r_obj = torch.ones(n_envs, device=self.device)
+        # Counter for consecutive steps where r_obj < threshold (for early termination)
+        self._obj_low_count = torch.zeros(n_envs, dtype=torch.long, device=self.device)
 
         # Root links
         self.root_links = [i for i, p in enumerate(
@@ -2171,6 +2177,12 @@ class TrackingHumanoid(Env):
             e_obj_p = e_p[:, obj_slice].sum(-1)  # object position error
             e_obj_a = e_a[:, obj_slice].square_().sum(-1)  # object orient error
             r_obj = torch.exp(-10 * e_obj_p) * 0.5 + torch.exp(-10 * e_obj_a) * 0.5
+            self.r_obj = r_obj
+            # Update consecutive low-r_obj counter for early termination
+            if self.obj_reward_term_threshold > 0:
+                low = r_obj < self.obj_reward_term_threshold
+                self._obj_low_count[low] += 1
+                self._obj_low_count[~low] = 0
             # Reweight: body 25% orient + 25% pos + 15% hand + 25% object (+ 10% acc below)
             rew = 0.25 * r_eo + 0.25 * r_ep + 0.15 * r_eh + 0.25 * r_obj
         else:
@@ -2276,6 +2288,14 @@ class TrackingHumanoid(Env):
                     .logical_or_(self.r_eo < 0.001)
                     .logical_or_(self.r_ep < 0.1)
                 )
+
+            # Object reward-based early termination: if r_obj stays below
+            # threshold for N consecutive steps, the object is stuck.
+            if self.dynamic_object and self.obj_reward_term_threshold > 0:
+                term_obj.logical_or_(
+                    self._obj_low_count >= self.obj_reward_term_steps
+                )
+
             # Only terminate after a few steps (avoid terminating on init jitter)
             term_obj.logical_and_(self.lifetime > 2)
             term = term.logical_or_(term_obj)
@@ -2300,6 +2320,9 @@ class TrackingHumanoid(Env):
                 else:
                     if torch.any(_ep_obj0 > 0.5).item():
                         _reasons.append(f"obj_pos_err({_obj_dist:.4f})")
+                if self.dynamic_object and self.obj_reward_term_threshold > 0:
+                    if self._obj_low_count[0] >= self.obj_reward_term_steps:
+                        _reasons.append(f"obj_reward_low(r_obj={self.r_obj[0].item():.4f},count={self._obj_low_count[0].item()})")
                 if (self.e_hand[0] > 0.5 and self.close_to_obj[0]).item():
                     _reasons.append(f"hand_err({self.e_hand[0].item():.4f})")
                 if (self.r_eo[0] < 0.001).item():

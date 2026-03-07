@@ -154,6 +154,8 @@ def cmd_prepare(args):
         smpl_params, obj_poses, skeleton_nodes,
         object_name="object", fps=30,
         smpl_model_path=os.path.expanduser(args.smpl_model_path),
+        l_leg_freeze_until_frame=getattr(args, "l_leg_freeze_until_frame", 0),
+        r_leg_freeze_until_frame=getattr(args, "r_leg_freeze_until_frame", 0),
     )
     motion_json = os.path.join(args.output_dir, "motion.json")
     import json
@@ -266,6 +268,8 @@ def create_env(args, n_envs, metadata):
         obj_ref_kp_orient=getattr(args, "obj_ref_kp_orient", None),
         obj_ref_kd_orient=getattr(args, "obj_ref_kd_orient", None),
         obj_term_threshold=getattr(args, "obj_term_threshold", 0.0),
+        obj_reward_term_threshold=getattr(args, "obj_reward_term_threshold", 0.0),
+        obj_reward_term_steps=getattr(args, "obj_reward_term_steps", 5),
         contact_reward_weight=getattr(args, "contact_reward_weight", 0.0),
         contact_warmup_steps=getattr(args, "contact_warmup_steps", 3),
         max_depenetration_velocity=getattr(args, "max_depenetration_velocity", 10.0),
@@ -1417,6 +1421,14 @@ def main():
     p_prepare.add_argument("--manually-fix-around-x-degrees", type=float, default=0.0,
                            help="Manual rotation fix (degrees) around X axis, "
                                 "applied to SMPLX + object data before conversion.")
+    p_prepare.add_argument("--l-leg-freeze-until-frame", type=int, default=0,
+                           help="HACK: for frames 0..N-1, replace entire left leg pose "
+                                "(L_Hip, L_Knee, L_Ankle, L_Toe) with the pose from frame N. "
+                                "0 = disabled.")
+    p_prepare.add_argument("--r-leg-freeze-until-frame", type=int, default=0,
+                           help="HACK: for frames 0..N-1, replace entire right leg pose "
+                                "(R_Hip, R_Knee, R_Ankle, R_Toe) with the pose from frame N. "
+                                "0 = disabled.")
 
     # preview
     p_preview = sub.add_parser("preview", help="Preview reference motion (no physics/RL)")
@@ -1461,6 +1473,11 @@ def main():
     p_train.add_argument("--obj-term-threshold", type=float, default=0.0,
                          help="Object early-termination distance threshold in metres (0=disabled). "
                               "Reset episode when object drifts beyond this distance from reference.")
+    p_train.add_argument("--obj-reward-term-threshold", type=float, default=0.0,
+                         help="Object reward early-termination threshold (0=disabled). "
+                              "Terminate episode when r_obj stays below this value for N consecutive steps.")
+    p_train.add_argument("--obj-reward-term-steps", type=int, default=5,
+                         help="Number of consecutive steps r_obj must be below threshold to trigger termination (default 5)")
     p_train.add_argument("--contact-reward-weight", type=float, default=0.0,
                          help="Weight for contact-maintenance reward (0=disabled). "
                               "Encourages keeping init-frame hand-object contacts.")
@@ -1522,6 +1539,10 @@ def main():
                          help="Object orientation PD torque Kd (default: 10%% of --obj-ref-kd)")
     p_test.add_argument("--obj-term-threshold", type=float, default=0.0,
                          help="Object early-termination distance threshold in metres (0=disabled)")
+    p_test.add_argument("--obj-reward-term-threshold", type=float, default=0.0,
+                         help="Object reward early-termination threshold (0=disabled)")
+    p_test.add_argument("--obj-reward-term-steps", type=int, default=5,
+                         help="Number of consecutive steps r_obj must be below threshold to trigger termination")
     p_test.add_argument("--contact-reward-weight", type=float, default=0.0,
                          help="Weight for contact-maintenance reward (0=disabled)")
     p_test.add_argument("--contact-warmup-steps", type=int, default=3,
@@ -1570,6 +1591,10 @@ def main():
                          help="Object orientation PD torque Kd (default: 10%% of --obj-ref-kd)")
     p_export.add_argument("--obj-term-threshold", type=float, default=0.0,
                          help="Object early-termination distance threshold in metres (0=disabled)")
+    p_export.add_argument("--obj-reward-term-threshold", type=float, default=0.0,
+                         help="Object reward early-termination threshold (0=disabled)")
+    p_export.add_argument("--obj-reward-term-steps", type=int, default=5,
+                         help="Number of consecutive steps r_obj must be below threshold to trigger termination")
     p_export.add_argument("--contact-reward-weight", type=float, default=0.0,
                          help="Weight for contact-maintenance reward (0=disabled)")
     p_export.add_argument("--contact-warmup-steps", type=int, default=3,

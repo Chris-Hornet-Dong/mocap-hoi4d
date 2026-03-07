@@ -7,7 +7,7 @@ SMPL_MODEL=~/work/assets/smpl-models
 SMPL_PARAMS=outputs/lift-chair/contact_opt-with_hamer-2/smpl_params_optimized.npz
 OBJ_MESH=outputs/lift-chair/sam3d_objects/object.ply
 OBJ_POSES=outputs/lift-chair/contact_opt-with_hamer-2/object_poses
-OUTPUT_DIR=outputs/lift-chair/physical_tracking-dynamic_object-v4
+OUTPUT_DIR=outputs/lift-chair/physical_tracking-dynamic_object-v5
 
 # 1. Prepare (skip — already done)
 conda run --prefix $CONDA_ENV --no-capture-output \
@@ -17,7 +17,9 @@ conda run --prefix $CONDA_ENV --no-capture-output \
     --object-mesh $OBJ_MESH \
     --object-poses $OBJ_POSES \
     --output-dir $OUTPUT_DIR \
-    --manually-fix-around-x-degrees -10
+    --manually-fix-around-x-degrees -10 \
+    --l-leg-freeze-until-frame 10 \
+    --r-leg-freeze-until-frame 10
 
 # # 2. Preview prepared
 # conda run --prefix $CONDA_ENV --no-capture-output \
@@ -26,6 +28,7 @@ conda run --prefix $CONDA_ENV --no-capture-output \
 #     --device 0 \
 #     --smpl-model-path $SMPL_MODEL \
 #     --source prepared
+# exit
 
 # 3. Train with dynamic object + reference force curriculum
 #    Kp=150 for first 500 epochs, then linear decay to 0 by epoch 3000.
@@ -58,4 +61,6 @@ conda run --prefix $CONDA_ENV --no-capture-output \
     --action-scale-factor 0.5 \
     --hand-orient-weight-scale 0.3 \
     --hand-pos-related-weight-scale 0.5 \
+    --obj-reward-term-threshold 0.1 \
+    --obj-reward-term-steps 5 \
 "$@";
