@@ -255,6 +255,8 @@ def create_env(args, n_envs, metadata):
         num_position_iterations=getattr(args, "num_position_iterations", 4),
         init_settle_steps=getattr(args, "init_settle_steps", 0),
         init_settle_dump_dir=getattr(args, "init_settle_dump_dir", None),
+        action_scale_factor=getattr(args, "action_scale_factor", 1.0),
+        vel_reward_weight=getattr(args, "vel_reward_weight", 0.0),
         **env_params,
     )
     env.build_motion_lib()
@@ -449,8 +451,13 @@ def cmd_train(args):
     while not env.request_quit:
         with torch.no_grad():
             obs, info = env.reset_done()
+            # Sanitize observations: replace NaN/Inf from simulation glitches
+            if obs.isnan().any() or obs.isinf().any():
+                obs = torch.nan_to_num(obs, nan=0.0, posinf=1e6, neginf=-1e6)
             actions, values, log_probs = model.act(obs, stochastic=True)
             obs_, rews, dones, info = env.step(actions)
+            if obs_.isnan().any() or obs_.isinf().any():
+                obs_ = torch.nan_to_num(obs_, nan=0.0, posinf=1e6, neginf=-1e6)
 
             # --- Capture camera frames ---
             if cam_handles and captured_count < capture_frames:
@@ -565,6 +572,11 @@ def cmd_train(args):
                         print(f"  v       NaN={v.isnan().any().item()} min={v.min().item():.6f} max={v.max().item():.6f}")
                         print(f"  ratio   NaN={ratio.isnan().any().item()} min={ratio.min().item():.4f} max={ratio.max().item():.4f}")
                         print(f"  pg_loss={pg_loss.item():.6f} vf_loss={vf_loss.item():.6f}")
+
+                    # Skip NaN/Inf batches to prevent corrupting network weights
+                    if torch.isnan(loss) or torch.isinf(loss):
+                        optimizer.zero_grad()
+                        continue
 
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(ac_parameters, 1.0)
@@ -1443,6 +1455,13 @@ def main():
                          help="Physics-only settle steps after reset to resolve interpenetration (0=disabled)")
     p_train.add_argument("--init-settle-dump-dir", default=None,
                          help="Directory to dump hand-object contact detail images after init settle")
+    p_train.add_argument("--action-scale-factor", type=float, default=1.0,
+                         help="Scale factor for action residual range (1.0=full joint range, "
+                              "0.1=10%% of joint range). Smaller values limit how far policy "
+                              "can deviate from reference pose per step.")
+    p_train.add_argument("--vel-reward-weight", type=float, default=0.0,
+                         help="Weight for velocity tracking reward (0=disabled). "
+                              "Penalises link velocity deviation from reference motion.")
 
     # test
     p_test = sub.add_parser("test", help="Visual test")

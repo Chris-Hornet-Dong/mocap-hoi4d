@@ -84,7 +84,8 @@ env_params = dict(
     key_link_weights_acc_penalty=dict(
         L_Ankle=1, L_Toe=1,
         R_Ankle=1, R_Toe=1,
-        L_Wrist=1, R_Wrist=1,
+        L_Shoulder=1, L_Elbow=1, L_Wrist=1,
+        R_Shoulder=1, R_Elbow=1, R_Wrist=1,
     ),
 )
 

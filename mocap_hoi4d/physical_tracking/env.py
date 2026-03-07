@@ -72,6 +72,8 @@ class Env:
         self.num_position_iterations = kwargs.pop("num_position_iterations", 4)
         self.init_settle_steps = kwargs.pop("init_settle_steps", 0)
         self.init_settle_dump_dir = kwargs.pop("init_settle_dump_dir", None)
+        self.action_scale_factor = kwargs.pop("action_scale_factor", 1.0)
+        self.vel_reward_weight = kwargs.pop("vel_reward_weight", 0.0)
         self.ground_y = ground_y
         if graphics_device is None:
             graphics_device = compute_device
@@ -270,6 +272,8 @@ class Env:
             dof_cnts += len(dof_prop)
         action_offset = 0.5 * np.add(action_upper, action_lower)
         action_scale *= 0.5 * np.subtract(action_upper, action_lower)
+        # Apply user-controlled scale factor to limit max residual
+        action_scale *= self.action_scale_factor
         self.action_offset = torch.tensor(action_offset, dtype=torch.float32, device=self.device)
         self.action_scale = torch.tensor(action_scale, dtype=torch.float32, device=self.device)
         self.actuated_dofs = torch.tensor(actuated_dof, dtype=torch.int64, device=self.device)
@@ -1262,11 +1266,14 @@ class TrackingHumanoid(Env):
         v2 = rotatepoint(orient_inv, link_tensor[..., 10:13])
         p_ = rotatepoint(orient_inv, target_link_tensor[..., :3] - origin)
         q_ = quatmultiply(orient_inv, target_link_tensor[..., 3:7])
+        v1_ = rotatepoint(orient_inv, target_link_tensor[..., 7:10])
+        v2_ = rotatepoint(orient_inv, target_link_tensor[..., 10:13])
 
         return torch.cat((
             p.reshape(n_envs, -1), q.reshape(n_envs, -1),
             v1.reshape(n_envs, -1), v2.reshape(n_envs, -1),
             p_.reshape(n_envs, -1), q_.reshape(n_envs, -1),
+            v1_.reshape(n_envs, -1), v2_.reshape(n_envs, -1),
         ), -1)
 
     # -----------------------------------------------------------------------
@@ -1325,8 +1332,8 @@ class TrackingHumanoid(Env):
             e_obj_p = e_p[:, obj_slice].sum(-1)  # object position error
             e_obj_a = e_a[:, obj_slice].square_().sum(-1)  # object orient error
             r_obj = torch.exp(-10 * e_obj_p) * 0.5 + torch.exp(-10 * e_obj_a) * 0.5
-            # Reweight: body 30% orient + 30% pos + 15% hand + 25% object
-            rew = 0.30 * r_eo + 0.30 * r_ep + 0.15 * r_eh + 0.25 * r_obj
+            # Reweight: body 25% orient + 25% pos + 15% hand + 25% object (+ 10% acc below)
+            rew = 0.25 * r_eo + 0.25 * r_ep + 0.15 * r_eh + 0.25 * r_obj
         else:
             rew = 0.4 * r_eo + 0.4 * r_ep + 0.2 * r_eh
 
@@ -1340,7 +1347,17 @@ class TrackingHumanoid(Env):
             v2 = self.state_hist[1, :, self.key_acc_links, :3] - self.state_hist[0, :, self.key_acc_links, :3]
             a = (v1 - v2).square_().sum(-1).mul_(self.key_link_weights_acc_penalty_t).sum(-1)
             r_acc = torch.exp(a.mul_(-self.fps * self.fps).mul_(self.lifetime > 2))
-            rew += 0.05 * r_acc
+            rew += 0.10 * r_acc
+
+        # Velocity tracking reward: penalise deviation from reference link velocities
+        if self.vel_reward_weight > 0:
+            cur_linvel = self.link_tensor[:, :, 7:10]
+            ref_linvel = self.target_link_tensor[:, :, 7:10]
+            e_vel = (cur_linvel - ref_linvel).square_().sum(-1)  # (n_envs, n_links)
+            # Weight by position-tracking weights so we focus on important links
+            e_vel_weighted = (e_vel * self.key_link_weights_pos).sum(-1)
+            r_vel = torch.exp(-5 * e_vel_weighted)
+            rew += self.vel_reward_weight * r_vel
 
         # Contact-maintenance reward: encourage keeping init-frame contacts
         if self.contact_reward_weight > 0 and self.has_objects:
