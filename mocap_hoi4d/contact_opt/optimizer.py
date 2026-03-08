@@ -781,6 +781,43 @@ class ContactOptimizer(DebugRenderMixin):
             # Collect loss history for curve plotting (only when debugging)
             _main_loss_history: list[dict[str, float]] = [] if _do_debug else []
 
+            # Collect video frames for frame-0 report
+            _report_video_frames: list[np.ndarray] = []
+
+            # Visualise input contactable regions for frame 0
+            if seq_i == 0 and K is not None:
+                with torch.no_grad():
+                    _kw_init = build_smpl_kwargs(
+                        out_params, seq_i, cfg.smpl_model_type,
+                        self.smpl_model, cfg.device,
+                    )
+                    _kw_init["transl"] = smpl_transl
+                    _kw_init["global_orient"] = smpl_orient
+                    _kw_init["body_pose"] = smpl_pose
+                    if left_hand_pose is not None:
+                        _kw_init["left_hand_pose"] = left_hand_pose
+                    if right_hand_pose is not None:
+                        _kw_init["right_hand_pose"] = right_hand_pose
+                    _hv_init_gl = self.smpl_model(**_kw_init).vertices[0]
+                    if obj_trans is not None:
+                        _R_init = axis_angle_to_rotmat_torch(obj_aa)
+                        _ov_can = torch.as_tensor(
+                            np.asarray(self.obj_canonical_mesh.vertices),
+                            device=cfg.device, dtype=torch.float32,
+                        )
+                        _ov_cam = _ov_can @ _R_init.T + obj_trans
+                        _ov_init_gl = cam_to_opengl(_ov_cam)
+                    else:
+                        _ov_init_gl = None
+                    self._render_input_contactable(
+                        _hv_init_gl.cpu().numpy(),
+                        _ov_init_gl.cpu().numpy() if _ov_init_gl is not None else np.zeros((0, 3)),
+                        K,
+                        frame_bgr.shape[0] if frame_bgr is not None else 720,
+                        frame_bgr.shape[1] if frame_bgr is not None else 1280,
+                        output_dir,
+                    )
+
             for it in trange(cfg.num_iters, desc=desc, leave=False):
                 optimizer.zero_grad()
 
@@ -1132,7 +1169,7 @@ class ContactOptimizer(DebugRenderMixin):
                 loss_log["tot"] = loss.item()
 
                 # Record for loss curve plotting
-                if _do_debug:
+                if _do_debug or seq_i == 0:
                     _main_loss_history.append(dict(loss_log))
 
                 loss.backward()
@@ -1165,6 +1202,19 @@ class ContactOptimizer(DebugRenderMixin):
                             R_obj=R_obj,
                         )
 
+                # Report video frame for frame 0 (every debug interval)
+                if (seq_i == 0 and K is not None
+                        and frame_bgr is not None
+                        and it % cfg.debug_iter_interval == 0):
+                    with torch.no_grad():
+                        _vf = self._render_report_video_frame(
+                            frame_bgr.shape[0], frame_bgr.shape[1], K,
+                            human_verts, obj_verts,
+                            loss_log, it, "Main Stage",
+                            obj_trans=obj_trans, R_obj=R_obj,
+                        )
+                        _report_video_frames.append(_vf)
+
             # Print final loss breakdown for this frame
             if loss_log:
                 parts = " ".join(f"{k}={v:.4f}" for k, v in sorted(loss_log.items()))
@@ -1177,6 +1227,9 @@ class ContactOptimizer(DebugRenderMixin):
                     output_dir / f"loss_curves_main_frame{seq_i}.png",
                     title=f"Main Stage Loss — Frame {seq_i}",
                 )
+
+            # Refinement loss history (initialised here so it's available for report)
+            _refine_loss_history: list[dict[str, float]] = []
 
             # ============================================================
             # Hand refinement stage: maximise contact area, prevent penetration
@@ -1242,8 +1295,6 @@ class ContactOptimizer(DebugRenderMixin):
                     obj_verts_fix = cam_to_opengl(obj_verts_can @ R_obj_fix.T + obj_trans_fix)
                     # Pre-compute camera-space obj_trans for SDF inverse transform
                     obj_trans_fix_cam = obj_trans_fix  # already in camera space
-
-                _refine_loss_history: list[dict[str, float]] = [] if _do_debug else []
 
                 for r_it in trange(cfg.hand_refine_iters,
                                    desc=f"  Refine {seq_i}/{self.num_frames}",
@@ -1455,7 +1506,7 @@ class ContactOptimizer(DebugRenderMixin):
                     r_log["rTot"] = r_loss.item()
 
                     # Record for loss curve plotting
-                    if _do_debug:
+                    if _do_debug or seq_i == 0:
                         _refine_loss_history.append(dict(r_log))
 
                     r_loss.backward()
@@ -1482,6 +1533,19 @@ class ContactOptimizer(DebugRenderMixin):
                                 obj_trans=obj_trans_fix,
                                 R_obj=R_obj_fix,
                             )
+
+                    # Report video frame for frame 0 (refinement stage)
+                    if (seq_i == 0 and K is not None
+                            and frame_bgr is not None
+                            and r_it % cfg.debug_iter_interval == 0):
+                        with torch.no_grad():
+                            _vf = self._render_report_video_frame(
+                                frame_bgr.shape[0], frame_bgr.shape[1], K,
+                                human_verts_r, obj_verts_fix,
+                                r_log, r_it, "Hand Refinement",
+                                obj_trans=obj_trans_fix, R_obj=R_obj_fix,
+                            )
+                            _report_video_frames.append(_vf)
 
                 # Plot loss curves for refinement stage
                 if _do_debug and _refine_loss_history:
@@ -1678,6 +1742,14 @@ class ContactOptimizer(DebugRenderMixin):
                             frame_bgr.shape[1] if frame_bgr is not None else 1280,
                             output_dir,
                         )
+
+            # Report video for frame 0 (encodes all collected frames)
+            if seq_i == 0 and _report_video_frames:
+                self._encode_report_video(
+                    _report_video_frames,
+                    output_dir / "report_frame0.mp4",
+                    fps=10,
+                )
 
             # Preview
             if cfg.render_preview:

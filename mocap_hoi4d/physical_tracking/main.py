@@ -644,7 +644,8 @@ def cmd_train(args):
             VIDEO_INTERVAL = getattr(args, "video_interval", 0) or TRAINING_PARAMS.get("video_interval", 0)
             if VIDEO_INTERVAL > 0 and epoch % VIDEO_INTERVAL == 0:
                 video_dir = os.path.join(args.output_dir, "videos")
-                _record_rollout_video(env, model, epoch, video_dir, max_steps=300)
+                _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
+                                      layout=getattr(args, "video_layout", "grid"))
 
             if epoch >= TRAINING_PARAMS["max_epochs"]:
                 break
@@ -652,12 +653,21 @@ def cmd_train(args):
 
 
 def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
-                          cam_width=480, cam_height=480, fps=30):
+                          cam_width=480, cam_height=480, fps=30,
+                          layout="grid", collect_poses=False):
     """Record a short rollout video using camera sensors (works in headless).
 
-    Creates 4 camera sensors (front, left, right, top) on env 0, runs the
-    current policy for up to ``max_steps`` steps (or until termination),
-    writes an mp4 video in a 2x2 grid layout.
+    Creates camera sensors on env 0, runs the current policy for up to
+    ``max_steps`` steps (or until termination), writes an mp4 video.
+
+    Args:
+        layout: "grid" for 2x2 grid (front/left/right/top), "front" for
+                front-view only.
+        collect_poses: If True, also collect env.pose() each step and return
+                       the list of pose dicts.
+
+    Returns:
+        List of pose dicts if collect_poses=True, else None.
     """
     from isaacgym import gymapi
     import ffmpeg
@@ -677,31 +687,38 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
     # Camera distance — closer than before for single-env zoom-in
     D = 1.8  # distance from target
 
+    # Height offset for front / side cameras (lower than target center
+    # for a slightly upward-looking angle that shows the full body better)
+    FRONT_SIDE_Y_OFFSET = 0.2
+
     # Front view (+Z direction)
     cam_front = env.gym.create_camera_sensor(env.envs[0], cam_props)
     env.gym.set_camera_location(
         cam_front, env.envs[0],
-        gymapi.Vec3(rx, ry + 0.5, rz + D), cam_target)
+        gymapi.Vec3(rx, ry + FRONT_SIDE_Y_OFFSET, rz + D), cam_target)
 
-    # Left view (+X direction)
-    cam_left = env.gym.create_camera_sensor(env.envs[0], cam_props)
-    env.gym.set_camera_location(
-        cam_left, env.envs[0],
-        gymapi.Vec3(rx + D, ry + 0.5, rz), cam_target)
+    cams = [cam_front]
 
-    # Right view (-X direction)
-    cam_right = env.gym.create_camera_sensor(env.envs[0], cam_props)
-    env.gym.set_camera_location(
-        cam_right, env.envs[0],
-        gymapi.Vec3(rx - D, ry + 0.5, rz), cam_target)
+    if layout == "grid":
+        # Left view (+X direction)
+        cam_left = env.gym.create_camera_sensor(env.envs[0], cam_props)
+        env.gym.set_camera_location(
+            cam_left, env.envs[0],
+            gymapi.Vec3(rx + D, ry + FRONT_SIDE_Y_OFFSET, rz), cam_target)
 
-    # Top view (looking down)
-    cam_top = env.gym.create_camera_sensor(env.envs[0], cam_props)
-    env.gym.set_camera_location(
-        cam_top, env.envs[0],
-        gymapi.Vec3(rx, ry + D + 0.5, rz + 0.01), cam_target)
+        # Right view (-X direction)
+        cam_right = env.gym.create_camera_sensor(env.envs[0], cam_props)
+        env.gym.set_camera_location(
+            cam_right, env.envs[0],
+            gymapi.Vec3(rx - D, ry + FRONT_SIDE_Y_OFFSET, rz), cam_target)
 
-    cams = [cam_front, cam_left, cam_right, cam_top]
+        # Top view (looking down)
+        cam_top = env.gym.create_camera_sensor(env.envs[0], cam_props)
+        env.gym.set_camera_location(
+            cam_top, env.envs[0],
+            gymapi.Vec3(rx, ry + D + 0.5, rz + 0.01), cam_target)
+
+        cams = [cam_front, cam_left, cam_right, cam_top]
 
     # Save env state to restore later
     was_training = env.training
@@ -715,14 +732,18 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
     env.done.fill_(True)
     env.reset_done()
 
-    # frames_grid[i] collects frames for camera i (front, left, right, top)
-    frames_grid = [[] for _ in range(4)]
+    n_cams = len(cams)
+    frames_grid = [[] for _ in range(n_cams)]
+    collected_poses = [] if collect_poses else None
 
     with torch.no_grad():
         for step in range(max_steps):
             obs, info = env.reset_done()
             actions = model.act(obs, stochastic=False)
             obs_, rews, dones, info = env.step(actions)
+
+            if collect_poses:
+                collected_poses.append(env.pose())
 
             # Update cameras to follow humanoid
             cur_pos = env.root_tensor[0, 0, :3].cpu().numpy()
@@ -731,16 +752,17 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
 
             env.gym.set_camera_location(
                 cam_front, env.envs[0],
-                gymapi.Vec3(cx, cy + 0.5, cz + D), ct)
-            env.gym.set_camera_location(
-                cam_left, env.envs[0],
-                gymapi.Vec3(cx + D, cy + 0.5, cz), ct)
-            env.gym.set_camera_location(
-                cam_right, env.envs[0],
-                gymapi.Vec3(cx - D, cy + 0.5, cz), ct)
-            env.gym.set_camera_location(
-                cam_top, env.envs[0],
-                gymapi.Vec3(cx, cy + D + 0.5, cz + 0.01), ct)
+                gymapi.Vec3(cx, cy + FRONT_SIDE_Y_OFFSET, cz + D), ct)
+            if layout == "grid":
+                env.gym.set_camera_location(
+                    cam_left, env.envs[0],
+                    gymapi.Vec3(cx + D, cy + FRONT_SIDE_Y_OFFSET, cz), ct)
+                env.gym.set_camera_location(
+                    cam_right, env.envs[0],
+                    gymapi.Vec3(cx - D, cy + FRONT_SIDE_Y_OFFSET, cz), ct)
+                env.gym.set_camera_location(
+                    cam_top, env.envs[0],
+                    gymapi.Vec3(cx, cy + D + 0.5, cz + 0.01), ct)
 
             env.gym.step_graphics(env.sim)
             env.gym.render_all_camera_sensors(env.sim)
@@ -753,10 +775,15 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
             if dones[0]:
                 break
 
-    # Stitch into 2x2 grid and write video via ffmpeg
+    # Stitch frames and write video via ffmpeg
     video_path = os.path.join(video_dir, f"epoch_{epoch:06d}.mp4")
     h, w = frames_grid[0][0].shape[:2]
-    grid_w, grid_h = w * 2, h * 2
+
+    if layout == "grid":
+        grid_w, grid_h = w * 2, h * 2
+    else:
+        grid_w, grid_h = w, h
+
     process = (
         ffmpeg
         .input("pipe:", format="rawvideo", pix_fmt="rgb24",
@@ -768,13 +795,17 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
     )
     n_frames = len(frames_grid[0])
     for fi in range(n_frames):
-        top_row = np.concatenate([frames_grid[0][fi], frames_grid[1][fi]], axis=1)
-        bot_row = np.concatenate([frames_grid[2][fi], frames_grid[3][fi]], axis=1)
-        combined = np.concatenate([top_row, bot_row], axis=0)
+        if layout == "grid":
+            top_row = np.concatenate([frames_grid[0][fi], frames_grid[1][fi]], axis=1)
+            bot_row = np.concatenate([frames_grid[2][fi], frames_grid[3][fi]], axis=1)
+            combined = np.concatenate([top_row, bot_row], axis=0)
+        else:
+            combined = frames_grid[0][fi]
         process.stdin.write(combined.tobytes())
     process.stdin.close()
     process.wait()
-    print(f"[Video] Saved epoch {epoch} rollout ({n_frames} frames, 2x2 grid) -> {video_path}")
+    layout_desc = "2x2 grid" if layout == "grid" else "front-only"
+    print(f"[Video] Saved epoch {epoch} rollout ({n_frames} frames, {layout_desc}) -> {video_path}")
 
     # Restore env state
     env.episode_length = old_episode_length
@@ -782,6 +813,8 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
         env.train()
     env.done.fill_(True)
     env.reset_done()
+
+    return collected_poses
 
 
 def cmd_test(args):
@@ -806,6 +839,29 @@ def cmd_test(args):
 
     model.eval()
     env.eval()
+
+    # Record rollout video if requested (headless-friendly, same as training videos)
+    export_smplx = getattr(args, "export_smplx", False)
+    if getattr(args, "save_video", None):
+        video_dir = os.path.dirname(args.save_video) or args.output_dir
+        os.makedirs(video_dir, exist_ok=True)
+        collected_poses = _record_rollout_video(
+            env, model, 0, video_dir,
+            max_steps=getattr(args, "episode_length", None) or 300,
+            layout=getattr(args, "video_layout", "grid"),
+            collect_poses=export_smplx)
+        # Rename the generated file to the user-specified path
+        default_path = os.path.join(video_dir, "epoch_000000.mp4")
+        if os.path.exists(default_path) and os.path.abspath(default_path) != os.path.abspath(args.save_video):
+            os.rename(default_path, args.save_video)
+            print(f"[Test] Video saved to {args.save_video}")
+        # Export SMPLX from the same rollout that produced the video
+        if export_smplx and collected_poses:
+            _export_frames_to_smplx(
+                collected_poses, metadata, args.output_dir,
+                smpl_model_path=getattr(args, "smpl_model_path", "~/work/assets/smpl-models"),
+            )
+
     env.episode_length = 500000
     env.reset()
     env.render()
@@ -827,10 +883,146 @@ def cmd_test(args):
         _, _, dones, _ = env.step(actions)
 
 
+def _export_frames_to_smplx(frames, metadata, output_dir, smpl_model_path):
+    """Convert collected pose frames to SMPLX npz + object poses and save."""
+    from scipy.spatial.transform import Rotation as Rot
+    from mocap_hoi4d.physical_tracking.convert_data import (
+        SMPLX_BODY_JOINT_NAMES, SMPLX_LHAND_JOINT_NAMES, SMPLX_RHAND_JOINT_NAMES,
+    )
+
+    orig_params = np.load(metadata["smpl_params_file"], allow_pickle=True)
+    pelvis_offset_orig = np.array(metadata["pelvis_offset"], dtype=np.float32)
+    fix_deg = metadata.get("manually_fix_around_x_degrees", 0.0)
+    R_fix = None
+    R_fix_inv = None
+    if fix_deg != 0.0:
+        from mocap_hoi4d.isaacgym_test.view_human_object import make_fix_rotation
+        R_fix = make_fix_rotation(fix_deg)
+        R_fix_inv = R_fix.T  # orthogonal → inverse == transpose
+        # pelvis_offset in the rotated (sim) coordinate system
+        pelvis_offset_sim = (R_fix @ pelvis_offset_orig.astype(np.float64)).astype(np.float32)
+    else:
+        pelvis_offset_sim = pelvis_offset_orig.copy()
+
+    from mocap_hoi4d.isaacgym_test.view_human_object import (
+        compute_ground_height as _cgh,
+        load_object_poses as _lop,
+        load_smpl_params as _lsp,
+        apply_fix_rotation_to_smpl as _frs,
+        apply_fix_rotation_to_obj_poses as _fro,
+    )
+    _op, _ = _lop(metadata["object_poses_dir"])
+    _sp, _ = _lsp(metadata["smpl_params_file"])
+    if fix_deg != 0.0:
+        _sp = _frs(_sp, R_fix)
+        _op = _fro(_op, R_fix)
+    export_ground_y = _cgh(
+        metadata["object_mesh"], _op, _sp,
+        smpl_model_path=os.path.expanduser(smpl_model_path),
+    )
+    y_shift_back = np.array([0.0, export_ground_y, 0.0], dtype=np.float32)
+    print(f"Export: reversing y_shift by {y_shift_back} (ground_y={export_ground_y:.4f})")
+    if fix_deg != 0.0:
+        print(f"Export: will reverse fix rotation of {fix_deg}° around X axis")
+
+    n_frames = len(frames)
+    transl = np.zeros((n_frames, 3), dtype=np.float32)
+    global_orient = np.zeros((n_frames, 3), dtype=np.float32)
+    body_pose = np.zeros((n_frames, 63), dtype=np.float32)
+    left_hand_pose = np.zeros((n_frames, 45), dtype=np.float32)
+    right_hand_pose = np.zeros((n_frames, 45), dtype=np.float32)
+    obj_poses_out = []
+
+    for fi, frame_data in enumerate(frames):
+        pose = frame_data["pose"]
+        obj = frame_data["obj"]
+
+        base = pose["base"]
+        # 1) Undo y_shift, get position in fix-rotated GL space
+        root_pos = np.array(base[:3], dtype=np.float64) + y_shift_back.astype(np.float64)
+        root_quat = np.array(base[3:7], dtype=np.float64)
+        # 2) Subtract pelvis_offset (in fix-rotated space) to get SMPL transl
+        smpl_transl_fix = root_pos - pelvis_offset_sim.astype(np.float64)
+        # 3) Get global_orient in fix-rotated GL space
+        R_go_fix = Rot.from_quat(root_quat).as_matrix()
+
+        if R_fix_inv is not None:
+            # 4) Reverse the fix rotation to recover original GL coordinates
+            smpl_transl_orig = (R_fix_inv @ smpl_transl_fix).astype(np.float32)
+            R_go_orig = R_fix_inv @ R_go_fix
+        else:
+            smpl_transl_orig = smpl_transl_fix.astype(np.float32)
+            R_go_orig = R_go_fix
+
+        transl[fi] = smpl_transl_orig
+        global_orient[fi] = Rot.from_matrix(R_go_orig).as_rotvec().astype(np.float32)
+
+        for jidx, jname in enumerate(SMPLX_BODY_JOINT_NAMES):
+            if jname in pose:
+                q = pose[jname]
+                aa = Rot.from_quat(q).as_rotvec()
+                body_pose[fi, jidx * 3:(jidx + 1) * 3] = aa.astype(np.float32)
+
+        for jidx, jname in enumerate(SMPLX_LHAND_JOINT_NAMES):
+            if jname in pose:
+                q = pose[jname]
+                aa = Rot.from_quat(q).as_rotvec()
+                left_hand_pose[fi, jidx * 3:(jidx + 1) * 3] = aa.astype(np.float32)
+
+        for jidx, jname in enumerate(SMPLX_RHAND_JOINT_NAMES):
+            if jname in pose:
+                q = pose[jname]
+                aa = Rot.from_quat(q).as_rotvec()
+                right_hand_pose[fi, jidx * 3:(jidx + 1) * 3] = aa.astype(np.float32)
+
+        if "object" in obj:
+            obj_state = obj["object"]
+            # Undo y_shift in fix-rotated GL space
+            t_gl_fix = np.array(obj_state[:3], dtype=np.float64) + y_shift_back.astype(np.float64)
+            R_gl_fix = Rot.from_quat(np.array(obj_state[3:7], dtype=np.float64)).as_matrix()
+
+            if R_fix_inv is not None:
+                # Reverse fix rotation to get original GL coordinates
+                t_gl = R_fix_inv @ t_gl_fix
+                R_gl = R_fix_inv @ R_gl_fix
+            else:
+                t_gl = t_gl_fix
+                R_gl = R_gl_fix
+
+            # GL → camera coordinate system
+            C = np.diag([1.0, -1.0, -1.0])
+            t_cam = C @ t_gl
+            R_cam = C @ R_gl
+            pose_4x4 = np.eye(4, dtype=np.float64)
+            pose_4x4[:3, :3] = R_cam
+            pose_4x4[:3, 3] = t_cam
+            obj_poses_out.append(pose_4x4)
+
+    export_dir = os.path.join(output_dir, "export")
+    os.makedirs(export_dir, exist_ok=True)
+
+    np.savez(
+        os.path.join(export_dir, "smpl_params_optimized.npz"),
+        transl=transl,
+        global_orient=global_orient,
+        body_pose=body_pose,
+        betas=orig_params["betas"],
+        left_hand_pose=left_hand_pose,
+        right_hand_pose=right_hand_pose,
+        frame_indices=orig_params.get("frame_indices", np.arange(n_frames, dtype=np.int32)),
+    )
+    print(f"Saved SMPLX params ({n_frames} frames) to {export_dir}/smpl_params_optimized.npz")
+
+    obj_pose_dir = os.path.join(export_dir, "object_poses")
+    os.makedirs(obj_pose_dir, exist_ok=True)
+    for fi, pose_mat in enumerate(obj_poses_out):
+        np.savetxt(os.path.join(obj_pose_dir, f"{fi:06d}.txt"), pose_mat)
+    print(f"Saved {len(obj_poses_out)} object poses to {obj_pose_dir}")
+
+
 def cmd_export(args):
     """Export trained tracking result back to SMPLX npz + object poses."""
     from mocap_hoi4d.physical_tracking.models import ACModel
-    from scipy.spatial.transform import Rotation as Rot
 
     metadata = load_metadata(args.output_dir)
     device = torch.device(args.device)
@@ -852,37 +1044,7 @@ def cmd_export(args):
     env.episode_length = 500000
     env.reset()
 
-    # Load original params for betas and frame count
     orig_params = np.load(metadata["smpl_params_file"], allow_pickle=True)
-    pelvis_offset = np.array(metadata["pelvis_offset"], dtype=np.float32)
-    fix_deg = metadata.get("manually_fix_around_x_degrees", 0.0)
-    if fix_deg != 0.0:
-        from mocap_hoi4d.isaacgym_test.view_human_object import make_fix_rotation
-        R_fix = make_fix_rotation(fix_deg)
-        pelvis_offset = (R_fix @ pelvis_offset.astype(np.float64)).astype(np.float32)
-
-    # Compute ground_y to reverse the y_shift applied during training
-    from mocap_hoi4d.isaacgym_test.view_human_object import (
-        compute_ground_height as _cgh,
-        load_object_poses as _lop,
-        load_smpl_params as _lsp,
-        apply_fix_rotation_to_smpl as _frs,
-        apply_fix_rotation_to_obj_poses as _fro,
-    )
-    _op, _ = _lop(metadata["object_poses_dir"])
-    _sp, _ = _lsp(metadata["smpl_params_file"])
-    if fix_deg != 0.0:
-        _sp = _frs(_sp, R_fix)
-        _op = _fro(_op, R_fix)
-    export_ground_y = _cgh(
-        metadata["object_mesh"], _op, _sp,
-        smpl_model_path=os.path.expanduser(
-            getattr(args, "smpl_model_path", "~/work/assets/smpl-models")
-        ),
-    )
-    # Sim positions are shifted by [0, -ground_y, 0]; to recover original, shift back
-    y_shift_back = np.array([0.0, export_ground_y, 0.0], dtype=np.float32)
-    print(f"Export: reversing y_shift by {y_shift_back} (ground_y={export_ground_y:.4f})")
 
     frames = []
     obs, info = env.reset_done()
@@ -896,87 +1058,10 @@ def cmd_export(args):
             break
 
     print(f"Collected {len(frames)} frames")
-
-    # Convert poses back to SMPLX format
-    from mocap_hoi4d.physical_tracking.convert_data import SMPLX_BODY_JOINT_NAMES, SMPLX_LHAND_JOINT_NAMES, SMPLX_RHAND_JOINT_NAMES
-
-    n_frames = len(frames)
-    transl = np.zeros((n_frames, 3), dtype=np.float32)
-    global_orient = np.zeros((n_frames, 3), dtype=np.float32)
-    body_pose = np.zeros((n_frames, 63), dtype=np.float32)
-    left_hand_pose = np.zeros((n_frames, 45), dtype=np.float32)
-    right_hand_pose = np.zeros((n_frames, 45), dtype=np.float32)
-    obj_poses_out = []
-
-    for fi, frame_data in enumerate(frames):
-        pose = frame_data["pose"]
-        obj = frame_data["obj"]
-
-        # Root: base = [px, py, pz, qx, qy, qz, qw]
-        base = pose["base"]
-        root_pos = np.array(base[:3], dtype=np.float32) + y_shift_back
-        root_quat = np.array(base[3:7], dtype=np.float32)  # xyzw
-        # transl = root_pos - pelvis_offset
-        transl[fi] = root_pos - pelvis_offset
-        # global_orient = quaternion → axis-angle
-        r = Rot.from_quat(root_quat)  # scipy expects xyzw
-        global_orient[fi] = r.as_rotvec().astype(np.float32)
-
-        # Body joints
-        for jidx, jname in enumerate(SMPLX_BODY_JOINT_NAMES):
-            if jname in pose:
-                q = pose[jname]  # [x, y, z, w]
-                aa = Rot.from_quat(q).as_rotvec()
-                body_pose[fi, jidx * 3:(jidx + 1) * 3] = aa.astype(np.float32)
-
-        # Hand joints
-        for jidx, jname in enumerate(SMPLX_LHAND_JOINT_NAMES):
-            if jname in pose:
-                q = pose[jname]
-                aa = Rot.from_quat(q).as_rotvec()
-                left_hand_pose[fi, jidx * 3:(jidx + 1) * 3] = aa.astype(np.float32)
-
-        for jidx, jname in enumerate(SMPLX_RHAND_JOINT_NAMES):
-            if jname in pose:
-                q = pose[jname]
-                aa = Rot.from_quat(q).as_rotvec()
-                right_hand_pose[fi, jidx * 3:(jidx + 1) * 3] = aa.astype(np.float32)
-
-        # Object: convert GL position/rotation back to camera convention
-        if "object" in obj:
-            obj_state = obj["object"]  # [px, py, pz, qx, qy, qz, qw, ...]
-            t_gl = np.array(obj_state[:3], dtype=np.float64) + y_shift_back.astype(np.float64)
-            q_gl = np.array(obj_state[3:7], dtype=np.float64)
-            C = np.diag([1.0, -1.0, -1.0])
-            t_cam = C @ t_gl
-            R_gl = Rot.from_quat(q_gl).as_matrix()
-            R_cam = C @ R_gl
-            pose_4x4 = np.eye(4, dtype=np.float64)
-            pose_4x4[:3, :3] = R_cam
-            pose_4x4[:3, 3] = t_cam
-            obj_poses_out.append(pose_4x4)
-
-    # Save results
-    export_dir = os.path.join(args.output_dir, "export")
-    os.makedirs(export_dir, exist_ok=True)
-
-    np.savez(
-        os.path.join(export_dir, "smpl_params_optimized.npz"),
-        transl=transl,
-        global_orient=global_orient,
-        body_pose=body_pose,
-        betas=orig_params["betas"],
-        left_hand_pose=left_hand_pose,
-        right_hand_pose=right_hand_pose,
-        frame_indices=orig_params.get("frame_indices", np.arange(n_frames, dtype=np.int32)),
+    _export_frames_to_smplx(
+        frames, metadata, args.output_dir,
+        smpl_model_path=getattr(args, "smpl_model_path", "~/work/assets/smpl-models"),
     )
-    print(f"Saved SMPLX params to {export_dir}/smpl_params_optimized.npz")
-
-    obj_pose_dir = os.path.join(export_dir, "object_poses")
-    os.makedirs(obj_pose_dir, exist_ok=True)
-    for fi, pose_mat in enumerate(obj_poses_out):
-        np.savetxt(os.path.join(obj_pose_dir, f"{fi:06d}.txt"), pose_mat)
-    print(f"Saved {len(obj_poses_out)} object poses to {obj_pose_dir}")
 
 
 def _create_preview_sim(metadata, compute_device, ground_y):
@@ -1456,6 +1541,8 @@ def main():
     p_train.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
     p_train.add_argument("--video-interval", type=int, default=500,
                          help="Record a rollout video every N epochs (0=disabled)")
+    p_train.add_argument("--video-layout", choices=["grid", "front"], default="grid",
+                         help="Video layout: 'grid' = 2x2 (front/left/right/top), 'front' = front-view only")
     p_train.add_argument("--dynamic-object", action="store_true",
                          help="Make object dynamic (driven by contact forces, not kinematic)")
     p_train.add_argument("--obj-ref-kp", type=float, default=0.0,
@@ -1525,6 +1612,12 @@ def main():
     p_test.add_argument("--ckpt", default=None)
     p_test.add_argument("--device", type=int, default=0)
     p_test.add_argument("--export-poses", default=None, help="Export pose pickle file")
+    p_test.add_argument("--save-video", default=None,
+                         help="Record a rollout video and save to this path")
+    p_test.add_argument("--video-layout", choices=["grid", "front"], default="grid",
+                         help="Video layout: 'grid' = 2x2 (front/left/right/top), 'front' = front-view only")
+    p_test.add_argument("--export-smplx", action="store_true",
+                         help="Export SMPLX params from the same rollout as --save-video (requires --save-video)")
     p_test.add_argument("--smpl-model-path", default=os.path.expanduser("~/work/assets/smpl-models"))
     p_test.add_argument("--debug", action="store_true", help="Enable verbose debug logging")
     p_test.add_argument("--dynamic-object", action="store_true",
@@ -1571,6 +1664,8 @@ def main():
                          help="Scale factor for hand link orientation tracking weights")
     p_test.add_argument("--hand-pos-related-weight-scale", type=float, default=1.0,
                          help="Scale factor for hand-object relative position weights")
+    p_test.add_argument("--action-scale-factor", type=float, default=1.0,
+                         help="Scale factor for action magnitude (must match training)")
 
     # export
     p_export = sub.add_parser("export", help="Export results to SMPLX format")
@@ -1623,6 +1718,8 @@ def main():
                          help="Scale factor for hand link orientation tracking weights")
     p_export.add_argument("--hand-pos-related-weight-scale", type=float, default=1.0,
                          help="Scale factor for hand-object relative position weights")
+    p_export.add_argument("--action-scale-factor", type=float, default=1.0,
+                         help="Scale factor for action magnitude (must match training)")
 
     args = parser.parse_args()
     if args.command == "prepare":

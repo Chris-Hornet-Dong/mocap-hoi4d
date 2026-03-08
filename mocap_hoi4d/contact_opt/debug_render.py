@@ -367,6 +367,129 @@ class DebugRenderMixin:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
             return fallback
 
+    def _render_input_contactable(
+        self,
+        human_verts_opengl: np.ndarray,
+        obj_verts_opengl: np.ndarray,
+        K: np.ndarray,
+        h: int,
+        w: int,
+        debug_dir: Path,
+    ) -> None:
+        """Render input contactable regions before optimisation starts."""
+        try:
+            import pyrender
+            import trimesh as _trimesh
+
+            focal = 0.5 * (K[0, 0] + K[1, 1])
+            cx, cy = K[0, 2], K[1, 2]
+
+            human_faces_np = np.asarray(self.smpl_model.faces, dtype=np.int32)
+            obj_faces_np = np.asarray(
+                self.obj_canonical_mesh.faces, dtype=np.int32,
+            )
+
+            human_base = np.array([0.75, 0.68, 0.62])
+            obj_base = np.array([0.82, 0.72, 0.55])
+            left_color = np.array([0.15, 0.35, 1.0])
+            right_color = np.array([1.0, 0.2, 0.15])
+
+            def _make_vertex_colors_merged(
+                n_verts, base_rgb, left_idx, right_idx,
+                left_rgb, right_rgb,
+            ):
+                colors = np.tile(
+                    np.append(base_rgb, 1.0), (n_verts, 1),
+                ).astype(np.float64)
+                left_set = set(left_idx.tolist()) if left_idx is not None and len(left_idx) > 0 else set()
+                right_set = set(right_idx.tolist()) if right_idx is not None and len(right_idx) > 0 else set()
+                overlap = left_set & right_set
+                left_only = left_set - overlap
+                right_only = right_set - overlap
+                if left_only:
+                    colors[list(left_only), :3] = left_rgb
+                if right_only:
+                    colors[list(right_only), :3] = right_rgb
+                if overlap:
+                    colors[list(overlap), :3] = 0.5 * (np.array(left_rgb) + np.array(right_rgb))
+                return colors
+
+            def _render_panel(verts, faces, vertex_colors):
+                tm = _trimesh.Trimesh(
+                    verts.copy(), faces.copy(), process=False,
+                    vertex_colors=(vertex_colors * 255).astype(np.uint8),
+                )
+                mesh = pyrender.Mesh.from_trimesh(tm)
+                scene = pyrender.Scene(
+                    bg_color=[0.12, 0.12, 0.12, 1.0],
+                    ambient_light=(0.3, 0.3, 0.3),
+                )
+                scene.add(mesh)
+                camera = pyrender.IntrinsicsCamera(
+                    fx=focal, fy=focal, cx=cx, cy=cy, zfar=1e12,
+                )
+                scene.add(camera, pose=np.eye(4))
+                try:
+                    import importlib.util as _ilu
+                    _rpath = (Path(__file__).resolve().parent.parent
+                              / "tools" / "renderer.py")
+                    _spec = _ilu.spec_from_file_location(
+                        "_renderer_mod", str(_rpath))
+                    _mod = _ilu.module_from_spec(_spec)
+                    _spec.loader.exec_module(_mod)
+                    for node in _mod.create_raymond_lights():
+                        scene.add_node(node)
+                except Exception:
+                    light = pyrender.DirectionalLight(
+                        color=np.ones(3), intensity=2.0)
+                    scene.add(light, pose=np.eye(4))
+                renderer = pyrender.OffscreenRenderer(
+                    viewport_width=w, viewport_height=h,
+                )
+                color, _ = renderer.render(
+                    scene, flags=pyrender.RenderFlags.RGBA)
+                renderer.delete()
+                return cv2.cvtColor(color[:, :, :3], cv2.COLOR_RGB2BGR)
+
+            n_hv = human_verts_opengl.shape[0]
+            n_ov = obj_verts_opengl.shape[0]
+
+            panel_human = _render_panel(
+                human_verts_opengl, human_faces_np,
+                _make_vertex_colors_merged(
+                    n_hv, human_base,
+                    self.human_contact_ci.left,
+                    self.human_contact_ci.right,
+                    left_color, right_color,
+                ),
+            )
+            panel_obj = _render_panel(
+                obj_verts_opengl, obj_faces_np,
+                _make_vertex_colors_merged(
+                    n_ov, obj_base,
+                    self.object_contact_ci.left,
+                    self.object_contact_ci.right,
+                    left_color, right_color,
+                ),
+            )
+
+            cv2.putText(panel_human, "Human contactable: Left(blue) Right(red)",
+                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                        (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(panel_obj, "Object contactable: Left(blue) Right(red)",
+                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                        (255, 255, 255), 2, cv2.LINE_AA)
+
+            combined = np.concatenate([panel_human, panel_obj], axis=0)
+
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            out_path = debug_dir / "frame0_input_contactable.png"
+            cv2.imwrite(str(out_path), combined)
+            print(f"[debug] Saved input contactable visualisation: {out_path}")
+
+        except Exception as e:
+            print(f"[debug] Failed to render input contactable visualisation: {e}")
+
     def _render_locked_contact_debug(
         self,
         human_verts_opengl: np.ndarray,
@@ -396,12 +519,25 @@ class DebugRenderMixin:
             left_color = np.array([0.15, 0.35, 1.0])
             right_color = np.array([1.0, 0.2, 0.15])
 
-            def _make_vertex_colors(n_verts, base_rgb, highlight_idx, highlight_rgb):
+            def _make_vertex_colors_merged(
+                n_verts, base_rgb, left_idx, right_idx,
+                left_rgb, right_rgb,
+            ):
+                """Assign left=blue, right=red; overlap gets average."""
                 colors = np.tile(
                     np.append(base_rgb, 1.0), (n_verts, 1),
                 ).astype(np.float64)
-                if highlight_idx is not None and len(highlight_idx) > 0:
-                    colors[highlight_idx, :3] = highlight_rgb
+                left_set = set(left_idx.tolist()) if left_idx is not None and len(left_idx) > 0 else set()
+                right_set = set(right_idx.tolist()) if right_idx is not None and len(right_idx) > 0 else set()
+                overlap = left_set & right_set
+                left_only = left_set - overlap
+                right_only = right_set - overlap
+                if left_only:
+                    colors[list(left_only), :3] = left_rgb
+                if right_only:
+                    colors[list(right_only), :3] = right_rgb
+                if overlap:
+                    colors[list(overlap), :3] = 0.5 * (np.array(left_rgb) + np.array(right_rgb))
                 return colors
 
             def _render_panel(verts, faces, vertex_colors):
@@ -453,21 +589,19 @@ class DebugRenderMixin:
             o_right_idx = (frame0_lock_right["obj_idx"].cpu().numpy()
                            if frame0_lock_right is not None else None)
 
-            panel_hl = _render_panel(
+            panel_human = _render_panel(
                 human_verts_opengl, human_faces_np,
-                _make_vertex_colors(n_hv, human_base, h_left_idx, left_color),
+                _make_vertex_colors_merged(
+                    n_hv, human_base, h_left_idx, h_right_idx,
+                    left_color, right_color,
+                ),
             )
-            panel_hr = _render_panel(
-                human_verts_opengl, human_faces_np,
-                _make_vertex_colors(n_hv, human_base, h_right_idx, right_color),
-            )
-            panel_ol = _render_panel(
+            panel_obj = _render_panel(
                 obj_verts_opengl, obj_faces_np,
-                _make_vertex_colors(n_ov, obj_base, o_left_idx, left_color),
-            )
-            panel_or = _render_panel(
-                obj_verts_opengl, obj_faces_np,
-                _make_vertex_colors(n_ov, obj_base, o_right_idx, right_color),
+                _make_vertex_colors_merged(
+                    n_ov, obj_base, o_left_idx, o_right_idx,
+                    left_color, right_color,
+                ),
             )
 
             def _put_label(img, text):
@@ -476,14 +610,10 @@ class DebugRenderMixin:
                             (255, 255, 255), 2, cv2.LINE_AA)
                 return img
 
-            _put_label(panel_hl, "Human - Left contact (blue)")
-            _put_label(panel_hr, "Human - Right contact (red)")
-            _put_label(panel_ol, "Object - Left contact (blue)")
-            _put_label(panel_or, "Object - Right contact (red)")
+            _put_label(panel_human, "Human contact: Left(blue) Right(red)")
+            _put_label(panel_obj, "Object contact: Left(blue) Right(red)")
 
-            top_row = np.concatenate([panel_hl, panel_hr], axis=1)
-            bot_row = np.concatenate([panel_ol, panel_or], axis=1)
-            combined = np.concatenate([top_row, bot_row], axis=0)
+            combined = np.concatenate([panel_human, panel_obj], axis=1)
 
             debug_dir.mkdir(parents=True, exist_ok=True)
             out_path = debug_dir / "frame0_locked_contact.png"
@@ -1053,3 +1183,130 @@ class DebugRenderMixin:
             )
         except Exception as e:
             print(f"  [preview] pyrender failed for frame {frame_idx}: {e}")
+
+    # ------------------------------------------------------------------
+    # Report video (frame-0 only): records the entire optimisation process
+    # ------------------------------------------------------------------
+
+    # Human-readable loss name mapping
+    _LOSS_READABLE_NAMES: dict[str, str] = {
+        # Main stage
+        "dH": "Human Depth (Chamfer)",
+        "dO": "Object Depth (Chamfer)",
+        "con": "Contact Attraction",
+        "pen": "Body Penetration",
+        "hPen": "Hand SDF Penetration",
+        "oReg": "Object Pose Regularization",
+        "oTmp": "Object Translation Smoothness",
+        "oRTmp": "Object Rotation Smoothness",
+        "sR_": "Body Pose Regularization",
+        "goR": "Global Orientation Regularization",
+        "trR": "Translation Regularization",
+        "hR_": "Hand Pose Regularization",
+        "hPCA": "Hand PCA Subspace Prior",
+        "hKP": "Hand 2D Keypoint Reprojection",
+        "hMANO": "MANO Hand Pose Prior",
+        "hWrst": "MANO Wrist Orientation Prior",
+        "sTmp": "SMPL Translation Smoothness",
+        "soTmp": "SMPL Orientation Smoothness",
+        "spTmp": "SMPL Pose Smoothness",
+        "hdTmp": "Head/Neck/Spine Smoothness",
+        "lhTmp": "Left Hand Smoothness",
+        "rhTmp": "Right Hand Smoothness",
+        "lhF0": "Left Hand Frame-0 Prior",
+        "rhF0": "Right Hand Frame-0 Prior",
+        "lcL": "Locked Contact (Left)",
+        "lcR": "Locked Contact (Right)",
+        "cTmpL": "Contact Temporal (Left)",
+        "cTmpR": "Contact Temporal (Right)",
+        "tot": "Total Loss",
+        # Refinement stage
+        "rCon": "Refinement: SDF Contact",
+        "rCov": "Refinement: Contact Coverage",
+        "rPen": "Refinement: Hand Penetration",
+        "rPCA": "Refinement: PCA Prior",
+        "rWst": "Refinement: Wrist Regularization",
+        "rNC": "Refinement: Non-Contact Repulsion",
+        "rKP": "Refinement: Hand 2D Keypoint",
+        "rMANO": "Refinement: MANO Hand Prior",
+        "rWrst": "Refinement: MANO Wrist Prior",
+        "rTot": "Refinement: Total Loss",
+    }
+
+    def _render_report_video_frame(
+        self,
+        h: int,
+        w: int,
+        K: np.ndarray,
+        human_verts: torch.Tensor,
+        obj_verts: torch.Tensor | None,
+        loss_log: dict[str, float],
+        iteration: int,
+        stage: str,
+        obj_trans: torch.Tensor | None = None,
+        R_obj: torch.Tensor | None = None,
+    ) -> np.ndarray:
+        """Render one frame for the report video: mesh column + SDF highlight column.
+
+        Returns a BGR image of shape (h, w*2, 3).
+        """
+        hv_np = human_verts.detach().cpu().numpy()
+
+        mesh_col = self._render_mesh_column(h, w, K, hv_np, obj_verts)
+        sdf_col = self._render_sdf_highlight_column(
+            h, w, K, human_verts, obj_verts,
+            obj_trans=obj_trans, R_obj=R_obj,
+        )
+
+        combined = np.concatenate([mesh_col, sdf_col], axis=1)
+
+        # Overlay iteration label only
+        cv2.putText(
+            combined, f"Iter {iteration}", (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA,
+        )
+
+        return combined
+
+    @staticmethod
+    def _encode_report_video(
+        frames: list[np.ndarray],
+        output_path: Path,
+        fps: int = 10,
+    ) -> None:
+        """Encode a list of BGR frames into an mp4 video via ffmpeg (libx264, yuv420p)."""
+        import subprocess
+        import tempfile
+
+        if not frames:
+            return
+        h, w = frames[0].shape[:2]
+        # Ensure even dimensions for yuv420p
+        h_even, w_even = h & ~1, w & ~1
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "-s", f"{w_even}x{h_even}",
+            "-r", str(fps),
+            "-i", "pipe:0",
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-crf", "18",
+            "-preset", "fast",
+            str(output_path),
+        ]
+        raw = b"".join(f[:h_even, :w_even].tobytes() for f in frames)
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        _, stderr = proc.communicate(input=raw)
+        if proc.returncode != 0:
+            print(f"[report] ffmpeg failed (rc={proc.returncode}): {stderr.decode(errors='replace')}")
+        else:
+            print(f"[report] Saved frame-0 report video ({len(frames)} frames): {output_path}")
