@@ -82,6 +82,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--w-hand-penetration", type=float, default=20.0,
                     help="Weight for hand-specific penetration loss in main stage")
     ap.add_argument("--w-smpl-pose-reg", type=float, default=0.01)
+    ap.add_argument("--w-smpl-head-reg", type=float, default=0.0,
+                    help="Extra regularization weight for head/neck joints toward init (0 = disabled)")
     ap.add_argument("--w-smpl-global-reg", type=float, default=1.0,
                     help="Regularization weight for global orientation toward init")
     ap.add_argument("--w-smpl-transl-reg", type=float, default=1.0,
@@ -236,6 +238,7 @@ def main() -> None:
         w_penetration=args.w_penetration,
         w_hand_penetration=args.w_hand_penetration,
         w_smpl_pose_reg=args.w_smpl_pose_reg,
+        w_smpl_head_reg=args.w_smpl_head_reg,
         w_smpl_global_reg=args.w_smpl_global_reg,
         w_smpl_transl_reg=args.w_smpl_transl_reg,
         w_hand_pose_reg=args.w_hand_pose_reg,
@@ -247,6 +250,7 @@ def main() -> None:
         w_temporal_smpl_orient=args.w_temporal_smpl_orient,
         w_temporal_smpl_pose=args.w_temporal_smpl_pose,
         w_temporal_hand=args.w_temporal_hand,
+        w_temporal_head=args.w_temporal_head,
         w_temporal_obj=args.w_temporal_obj,
         w_temporal_obj_rot=args.w_temporal_obj_rot,
         w_temporal_contact=args.w_temporal_contact,

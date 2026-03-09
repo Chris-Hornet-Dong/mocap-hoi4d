@@ -44,6 +44,7 @@ class ContactOptConfig:
     w_penetration: float = 10.0
     w_hand_penetration: float = 20.0
     w_smpl_pose_reg: float = 0.01
+    w_smpl_head_reg: float = 0.0        # extra regularization for head/neck joints toward init (0 = disabled)
     w_smpl_global_reg: float = 1.0      # regularize global_orient toward init
     w_smpl_transl_reg: float = 1.0      # regularize transl toward init
     w_hand_pose_reg: float = 0.001

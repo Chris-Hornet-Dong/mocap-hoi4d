@@ -958,6 +958,19 @@ class ContactOptimizer(DebugRenderMixin):
                     loss = loss + cfg.w_smpl_pose_reg * l_smpl_reg
                     loss_log["sR_"] = l_smpl_reg.item()
 
+                # 6-head. Extra head/neck joint regularization toward init
+                #         (joints 11=Neck, 14=Head in body_pose, 0-indexed)
+                if cfg.w_smpl_head_reg > 0:
+                    _head_reg_joints = [11, 14]
+                    l_head_reg = torch.tensor(0.0, device=cfg.device)
+                    for _j in _head_reg_joints:
+                        l_head_reg = l_head_reg + (
+                            smpl_pose[0, _j*3:(_j+1)*3]
+                            - smpl_pose_init[0, _j*3:(_j+1)*3]
+                        ).pow(2).sum()
+                    loss = loss + cfg.w_smpl_head_reg * l_head_reg
+                    loss_log["hdR"] = l_head_reg.item()
+
                 # 6a. Global orient regularization — keep global orientation close to init
                 if cfg.w_smpl_global_reg > 0:
                     l_go_reg = (smpl_orient - smpl_orient_init).pow(2).sum()
