@@ -2,6 +2,7 @@ FoundationPose/
 RGBTrack/
 GVHMR/
 
+.codebuddy/
 .vscode/
 assets
 outputs
