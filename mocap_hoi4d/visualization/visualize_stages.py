@@ -270,6 +270,65 @@ class Stage:
 
 
 # ---------------------------------------------------------------------------
+# White-background rendering
+# ---------------------------------------------------------------------------
+
+def render_white_bg(
+    meshes: list[tuple[np.ndarray, np.ndarray, tuple[float, float, float]]],
+    focal_length: float,
+    h: int,
+    w: int,
+) -> np.ndarray:
+    """Render meshes on a white background using pyrender.
+
+    Returns:
+        RGB uint8 image (h, w, 3).
+    """
+    import pyrender
+    import trimesh as tm
+
+    rot = tm.transformations.rotation_matrix(np.radians(180), [1, 0, 0])
+
+    scene = pyrender.Scene(
+        bg_color=[255, 255, 255, 255],
+        ambient_light=(0.3, 0.3, 0.3),
+    )
+
+    for verts, faces, color_rgb in meshes:
+        material = pyrender.MetallicRoughnessMaterial(
+            metallicFactor=0.0,
+            alphaMode="OPAQUE",
+            baseColorFactor=(*color_rgb, 1.0),
+        )
+        mesh = tm.Trimesh(verts.copy(), faces.copy())
+        mesh.apply_transform(rot)
+        scene.add(pyrender.Mesh.from_trimesh(mesh, material=material))
+
+    camera = pyrender.IntrinsicsCamera(
+        fx=focal_length, fy=focal_length,
+        cx=w / 2.0, cy=h / 2.0,
+        zfar=1e12,
+    )
+    scene.add(camera, pose=np.eye(4))
+
+    try:
+        from mocap_hoi4d.tools.renderer import create_raymond_lights
+    except ImportError:
+        create_raymond_lights = None
+    if create_raymond_lights is not None:
+        for node in create_raymond_lights():
+            scene.add_node(node)
+    else:
+        light = pyrender.DirectionalLight(color=[1.0, 1.0, 1.0], intensity=2.0)
+        scene.add(light, pose=np.eye(4))
+
+    renderer = pyrender.OffscreenRenderer(viewport_width=w, viewport_height=h)
+    color, _ = renderer.render(scene, flags=pyrender.RenderFlags.RGBA)
+    renderer.delete()
+    return color[:, :, :3].copy()
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -285,6 +344,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--depth-dir", default=None,
                         help="Depth npz dir (for reading focal length / intrinsics).")
     parser.add_argument("--output-path", required=True)
+    parser.add_argument("--output-mode", default="overlay",
+                        choices=("overlay", "white-bg"),
+                        help="'overlay' renders on input RGB; 'white-bg' renders on white background.")
     parser.add_argument("--max-height", type=int, default=720)
     parser.add_argument("--fps", type=float, default=30.0)
     parser.add_argument("--max-frames", type=int, default=0)
@@ -328,6 +390,7 @@ def main():
 
     panel_h = args.max_height if args.max_height > 0 else 0
     show_input = not args.no_input_panel
+    use_white_bg = args.output_mode == "white-bg"
 
     combined_frames: list[np.ndarray] = []
     n_stages = len(stages)
@@ -365,12 +428,18 @@ def main():
         for stage in stages:
             mesh_list = stage.get_meshes(frame_idx)
             if mesh_list:
-                overlay = render_overlay(frame_rgb, mesh_list, focal)
+                if use_white_bg:
+                    panel = render_white_bg(mesh_list, focal, h, w)
+                else:
+                    panel = render_overlay(frame_rgb, mesh_list, focal)
             else:
-                overlay = frame_rgb.copy()
+                if use_white_bg:
+                    panel = np.full((h, w, 3), 255, dtype=np.uint8)
+                else:
+                    panel = frame_rgb.copy()
             if panel_h > 0:
-                overlay = resize_to_height(overlay, panel_h)
-            panels.append(overlay)
+                panel = resize_to_height(panel, panel_h)
+            panels.append(panel)
 
         # Ensure uniform size
         target_h = panels[0].shape[0]
