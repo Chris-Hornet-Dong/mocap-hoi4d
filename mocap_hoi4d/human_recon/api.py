@@ -1,0 +1,119 @@
+"""Human reconstruction stage public API.
+
+Responsibilities
+----------------
+1. Reconstruct per-frame human meshes (SAM3D-Body)
+2. Convert mesh topology to SMPL parameters (MHR → SMPL)
+3. Estimate hand pose parameters (HaMeR)
+
+Protocol: any backend must implement ``run(config) -> HumanReconOutput``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional, Protocol, runtime_checkable
+
+from ..core.types import CameraIntrinsics, CoordSys, SmplParams
+from ..core.registry import get_impl
+
+
+# ---------------------------------------------------------------------------
+# Backend-specific parameter groups
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Sam3dMhrParams:
+    """Parameters specific to the ``sam3d_mhr`` backend."""
+
+    hamer_dir: str = ""
+    num_betas: int = 10
+    batch_size: int = 256
+    save_preview: bool = True
+
+
+@dataclass
+class GvhmrParams:
+    """Parameters specific to the ``gvhmr`` backend."""
+
+    conda_env: str = "~/work/envs/gvhmr"
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass
+class HumanReconConfig:
+    """Configuration for the human reconstruction stage."""
+
+    # ── Inputs (filled by pipeline) ────────────────────────────────────
+    frames_dir: str = ""
+    human_masks_dir: str = ""
+    depth_dir: str = ""
+    output_dir: str = ""
+    video_path: str = ""
+
+    # ── Shared SMPL settings ───────────────────────────────────────────
+    smpl_model_path: str = ""
+    smpl_model_type: str = "smplx"
+    gender: str = "neutral"
+    device: str = "cuda"
+
+    # ── Backend selection ──────────────────────────────────────────────
+    backend: str = "sam3d_mhr"
+
+    # ── Backend-specific params ────────────────────────────────────────
+    sam3d_mhr: Sam3dMhrParams = field(default_factory=Sam3dMhrParams)
+    gvhmr: GvhmrParams = field(default_factory=GvhmrParams)
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+@dataclass
+class HumanReconOutput:
+    """Output of the human reconstruction stage."""
+
+    smpl_params: SmplParams
+    smpl_params_file: str  # Path to saved .npz file
+
+    # Optional: per-frame reconstructed meshes directory
+    meshes_dir: Optional[str] = None
+
+    # HaMeR hand keypoints file (if HaMeR was run)
+    hand_keypoints_file: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Protocol
+# ---------------------------------------------------------------------------
+
+@runtime_checkable
+class HumanReconBackend(Protocol):
+    """Protocol that all human_recon backends must satisfy."""
+
+    def run(self, config: HumanReconConfig) -> HumanReconOutput: ...
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def run(config: HumanReconConfig, backend: Optional[str] = None) -> HumanReconOutput:
+    """Run the human reconstruction stage.
+
+    Parameters
+    ----------
+    config : Human reconstruction configuration.
+    backend : Name of the backend implementation to use.
+              Falls back to ``config.backend`` if not given.
+
+    Returns
+    -------
+    HumanReconOutput with SMPL parameters and optional meshes.
+    """
+    backend = backend or config.backend
+    impl = get_impl("human_recon", backend)
+    return impl().run(config)

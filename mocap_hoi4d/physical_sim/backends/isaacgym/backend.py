@@ -1,0 +1,141 @@
+"""IsaacGym PPO-based physical simulation backend.
+
+Wraps the legacy ``_legacy.physical_tracking`` module which runs in a
+separate IsaacGym conda environment.
+
+Pipeline steps (modes)
+----------------------
+1. ``prepare`` – Convert SMPL + object data to IsaacGym format
+2. ``train`` – PPO training to track reference motion
+3. ``test`` – Rollout and generate video
+4. ``export`` – Export physically-plausible SMPL-X params
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+
+from mocap_hoi4d.core.registry import register
+from mocap_hoi4d.core.types import CoordSys
+from mocap_hoi4d.core.io import load_smpl_params
+from mocap_hoi4d.physical_sim.api import PhysicalSimConfig, PhysicalSimOutput, IsaacGymParams
+
+
+@register("physical_sim", "isaacgym")
+class IsaacGymBackend:
+    """Physical simulation using IsaacGym + PPO."""
+
+    def run(self, config: PhysicalSimConfig) -> PhysicalSimOutput:
+        # Backend-specific params
+        params = config.isaacgym
+
+        conda_env = os.path.expanduser(params.conda_env)
+        os.makedirs(config.output_dir, exist_ok=True)
+
+        modes = self._resolve_modes(params.mode, params)
+
+        for mode in modes:
+            self._run_mode(mode, config, params, conda_env)
+
+        # Locate outputs
+        exported_file = os.path.join(config.output_dir, "exported_smplx.npz")
+        video_path = os.path.join(config.output_dir, "test_rollout.mp4")
+        ckpt_dir = os.path.join(config.output_dir, "ckpt")
+
+        # Load exported SMPL params if available
+        if os.path.exists(exported_file):
+            smpl_params = load_smpl_params(exported_file)
+        else:
+            # Fallback: load input params
+            smpl_params = load_smpl_params(config.smpl_params_file)
+
+        # Physical simulation operates in OPENGL internally but exports OPENCV
+        smpl_params.coord_sys = CoordSys.OPENCV
+
+        return PhysicalSimOutput(
+            smpl_params=smpl_params,
+            smpl_params_file=exported_file if os.path.exists(exported_file) else config.smpl_params_file,
+            video_path=video_path if os.path.exists(video_path) else None,
+            checkpoint_dir=ckpt_dir if os.path.exists(ckpt_dir) else None,
+        )
+
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_modes(mode: str, params: IsaacGymParams) -> list[str]:
+        """Resolve the run mode(s)."""
+        if mode == "all":
+            return ["prepare", "train", "test"]
+        return [mode]
+
+    def _run_mode(self, mode: str, config: PhysicalSimConfig, params: IsaacGymParams, conda_env: str) -> None:
+        """Run a single mode (prepare/train/test/export)."""
+        cmd = [
+            "conda", "run", "--prefix", conda_env, "--no-capture-output",
+            "python", "-m", "mocap_hoi4d._legacy.physical_tracking.main",
+            mode,
+            "--smpl-model-path", os.path.expanduser(config.smpl_model_path),
+            "--output-dir", config.output_dir,
+            "--device", str(config.device),
+        ]
+
+        if mode == "prepare":
+            cmd += [
+                "--smpl-params-file", config.smpl_params_file,
+                "--object-mesh", config.object_mesh,
+                "--object-poses", config.object_poses_dir,
+            ]
+            if params.manually_fix_around_x_degrees is not None:
+                cmd += ["--manually-fix-around-x-degrees", str(params.manually_fix_around_x_degrees)]
+            if params.l_leg_freeze_until_frame > 0:
+                cmd += ["--l-leg-freeze-until-frame", str(params.l_leg_freeze_until_frame)]
+            if params.r_leg_freeze_until_frame > 0:
+                cmd += ["--r-leg-freeze-until-frame", str(params.r_leg_freeze_until_frame)]
+
+        elif mode == "train":
+            cmd += self._training_args(params)
+
+        elif mode in ("test", "export"):
+            ckpt = params.checkpoint or os.path.join(config.output_dir, "ckpt")
+            cmd += ["--ckpt", ckpt]
+            cmd += self._training_args(params)
+            if mode == "test":
+                video_path = os.path.join(config.output_dir, "test_rollout.mp4")
+                cmd += [
+                    "--save-video", video_path,
+                    "--export-smplx",
+                    "--video-layout", params.video_layout,
+                ]
+
+        subprocess.run(cmd, check=True)
+
+    @staticmethod
+    def _training_args(params: IsaacGymParams) -> list[str]:
+        """Build common training/test arguments."""
+        args = [
+            "--num-envs", str(params.num_envs),
+            "--episode-length", str(params.episode_length),
+            "--action-scale-factor", str(params.action_scale_factor),
+            "--vel-reward-weight", str(params.vel_reward_weight),
+            "--hand-orient-weight-scale", str(params.hand_orient_weight_scale),
+            "--hand-pos-related-weight-scale", str(params.hand_pos_related_weight_scale),
+            "--obj-reward-term-threshold", str(params.obj_reward_term_threshold),
+            "--obj-reward-term-steps", str(params.obj_reward_term_steps),
+            "--contact-reward-weight", str(params.contact_reward_weight),
+            "--contact-warmup-steps", str(params.contact_warmup_steps),
+            "--max-depenetration-velocity", str(params.max_depenetration_velocity),
+            "--num-position-iterations", str(params.num_position_iterations),
+            "--init-settle-steps", str(params.init_settle_steps),
+            "--obj-ref-kp", str(params.obj_ref_kp),
+            "--obj-ref-kd", str(params.obj_ref_kd),
+            "--obj-ref-kp-orient", str(params.obj_ref_kp_orient),
+            "--obj-ref-kd-orient", str(params.obj_ref_kd_orient),
+            "--video-interval", str(params.video_interval),
+        ]
+        if params.dynamic_object:
+            args.append("--dynamic-object")
+        args.append("--no-random-init")
+        return args

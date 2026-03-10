@@ -1,0 +1,142 @@
+"""Coarse alignment stage public API.
+
+Responsibilities
+----------------
+1. Align SMPL translation to monocular depth maps
+2. Apply temporal smoothing to global orientation and body pose
+3. Track 6-DoF object pose per frame (e.g. FoundationPose)
+4. Optionally optimize all SMPL params jointly
+
+This stage takes the raw SMPL params (from human_recon) and the canonical
+object mesh (from object_recon) and produces **aligned** SMPL params plus
+**tracked object poses**.
+
+Protocol: any backend must implement ``run(config) -> CoarseAlignOutput``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional, Protocol, runtime_checkable
+
+from ..core.types import CoordSys, SmplParams, ObjectPoseSequence
+from ..core.registry import get_impl
+
+
+# ---------------------------------------------------------------------------
+# Backend-specific parameter groups
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DepthAlignParams:
+    """Parameters specific to the ``depth_align`` backend."""
+
+    # Human alignment options
+    align_iters: int = 100
+    align_lr: float = 0.01
+    temporal_init: bool = True
+    temporal_smooth_weight: float = 0.05
+    reproj_weight: float = 2.0
+    reproj_sigma: float = 3.0
+    optimize_all_params: bool = True
+    pose_lr_factor: float = 0.5
+    pose_reg_weight: float = 0.05
+    joint2d_weight: float = 0.02
+
+    # Smoothing
+    smooth_global_orient: bool = True
+    global_orient_smooth_alpha: float = 0.8
+    smooth_pose: bool = True
+    pose_smooth_alpha: float = 0.1
+
+    # Preview
+    preview_renderer: str = "sam3d"
+
+    # Object tracking (FoundationPose)
+    object_id: int = 0
+    est_refine_iter: int = 10
+    track_refine_iter: int = 10
+    smooth_object_poses: bool = True
+    auto_scale_search: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CoarseAlignConfig:
+    """Configuration for the coarse alignment stage."""
+
+    # ── Inputs (filled by pipeline) ────────────────────────────────────
+    smpl_params_file: str = ""
+    smpl_model_path: str = ""
+    smpl_model_type: str = "smplx"
+    gender: str = "neutral"
+
+    depth_dir: str = ""
+    human_mask_dir: str = ""
+    frames_dir: str = ""
+
+    canonical_mesh_path: str = ""          # From object_recon
+    object_masks_dir: str = ""             # From preprocessing
+    video_path: str = ""
+    output_dir: str = ""
+    device: str = "cuda"
+
+    # ── Backend selection ──────────────────────────────────────────────
+    backend: str = "depth_align"
+
+    # ── Backend-specific params ────────────────────────────────────────
+    depth_align: DepthAlignParams = field(default_factory=DepthAlignParams)
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CoarseAlignOutput:
+    """Output of the coarse alignment stage."""
+
+    # Human
+    smpl_params: SmplParams
+    smpl_params_file: str  # Path to saved aligned .npz
+
+    # Object
+    object_poses: Optional[ObjectPoseSequence] = None
+    object_pose_dir: Optional[str] = None   # Directory with per-frame pose .txt files
+    canonical_mesh_path: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Protocol
+# ---------------------------------------------------------------------------
+
+@runtime_checkable
+class CoarseAlignBackend(Protocol):
+    """Protocol that all coarse_align backends must satisfy."""
+
+    def run(self, config: CoarseAlignConfig) -> CoarseAlignOutput: ...
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def run(config: CoarseAlignConfig, backend: Optional[str] = None) -> CoarseAlignOutput:
+    """Run the coarse alignment stage.
+
+    Parameters
+    ----------
+    config : Coarse alignment configuration.
+    backend : Name of the backend to use.
+              Falls back to ``config.backend`` if not given.
+
+    Returns
+    -------
+    CoarseAlignOutput with aligned SMPL parameters and tracked object poses.
+    """
+    backend = backend or config.backend
+    impl = get_impl("coarse_align", backend)
+    return impl().run(config)

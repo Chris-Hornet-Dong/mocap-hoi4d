@@ -1,0 +1,195 @@
+"""Depth alignment + FoundationPose backend for coarse alignment.
+
+Sub-steps
+---------
+1. Align SMPL translation to monocular depth maps + temporal smoothing  (human)
+2. Track 6-DoF object pose via FoundationPose  (object)
+
+Wraps legacy tools:
+- ``_legacy.tools.align_smpl_to_depths_and_video``
+- ``_legacy.tools.foundationpose.run_video_pose.sh``
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import warnings
+
+import numpy as np
+
+from mocap_hoi4d.core.registry import register
+from mocap_hoi4d.core.types import CoordSys, ObjectPoseSequence
+from mocap_hoi4d.core.io import load_smpl_params
+from mocap_hoi4d.coarse_align.api import CoarseAlignConfig, CoarseAlignOutput
+
+
+@register("coarse_align", "depth_align")
+class DepthAlignBackend:
+    """SMPL-to-depth alignment + FoundationPose object tracking."""
+
+    def run(self, config: CoarseAlignConfig) -> CoarseAlignOutput:
+        # Backend-specific params
+        params = config.depth_align
+
+        os.makedirs(config.output_dir, exist_ok=True)
+
+        # ── Step 1: Human SMPL alignment ──────────────────────────────
+        aligned_file = os.path.join(config.output_dir, "smpl_params_aligned.npz")
+        if not os.path.exists(aligned_file):
+            self._run_human_alignment(config, params)
+        else:
+            warnings.warn(f"SMPL alignment file already exists: '{aligned_file}'. Skip")
+
+        smpl_params = load_smpl_params(aligned_file)
+        smpl_params.coord_sys = CoordSys.OPENCV
+
+        # ── Step 2: Object pose tracking (FoundationPose) ─────────────
+        object_poses = None
+        object_pose_dir = None
+        canonical_mesh = config.canonical_mesh_path or None
+
+        if config.canonical_mesh_path and config.object_masks_dir:
+            fp_dir = os.path.join(config.output_dir, "foundationpose_pose")
+
+            self._run_foundationpose(
+                mesh_file=config.canonical_mesh_path,
+                depth_dir=config.depth_dir,
+                mask_dir=config.object_masks_dir,
+                frames_dir=config.frames_dir,
+                output_dir=fp_dir,
+                object_id=params.object_id,
+                est_refine_iter=params.est_refine_iter,
+                track_refine_iter=params.track_refine_iter,
+                smooth_poses=params.smooth_object_poses,
+                auto_scale_search=params.auto_scale_search,
+            )
+
+            # Load tracked poses
+            object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_smoothed")
+            if not os.path.isdir(object_pose_dir):
+                object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam")
+
+            object_poses = self._load_fp_poses(object_pose_dir, config.canonical_mesh_path)
+
+        return CoarseAlignOutput(
+            smpl_params=smpl_params,
+            smpl_params_file=aligned_file,
+            object_poses=object_poses,
+            object_pose_dir=object_pose_dir,
+            canonical_mesh_path=canonical_mesh,
+        )
+
+    # ------------------------------------------------------------------
+    # Human alignment
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _run_human_alignment(config: CoarseAlignConfig, params) -> None:
+        """Run the legacy SMPL-to-depth alignment script."""
+        script = os.path.join(
+            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools",
+            "align_smpl_to_depths_and_video.py"
+        )
+        script = os.path.normpath(script)
+
+        if not os.path.exists(script):
+            raise FileNotFoundError(f"Legacy tool not found: {script}")
+
+        cmd = [
+            "python", script,
+            "--smpl-params-file", config.smpl_params_file,
+            "--smpl-model-path", config.smpl_model_path,
+            "--smpl-model-type", config.smpl_model_type,
+            "--gender", config.gender,
+            "--depth-dir", config.depth_dir,
+            "--human-mask-dir", config.human_mask_dir,
+            "--frames-dir", config.frames_dir,
+            "--output-dir", config.output_dir,
+            "--device", config.device,
+            "--preview-renderer", params.preview_renderer,
+            "--align-iters", str(params.align_iters),
+            "--align-lr", str(params.align_lr),
+            "--temporal-smooth-weight", str(params.temporal_smooth_weight),
+            "--reproj-weight", str(params.reproj_weight),
+            "--reproj-sigma", str(params.reproj_sigma),
+            "--pose-lr-factor", str(params.pose_lr_factor),
+            "--pose-reg-weight", str(params.pose_reg_weight),
+            "--joint2d-weight", str(params.joint2d_weight),
+            "--global-orient-smooth-alpha", str(params.global_orient_smooth_alpha),
+            "--pose-smooth-alpha", str(params.pose_smooth_alpha),
+        ]
+
+        if params.temporal_init:
+            cmd.append("--temporal-init")
+        if params.optimize_all_params:
+            cmd.append("--optimize-all-params")
+        if params.smooth_global_orient:
+            cmd.append("--smooth-global-orient")
+        if params.smooth_pose:
+            cmd.append("--smooth-pose")
+
+        subprocess.run(cmd, check=True)
+
+    # ------------------------------------------------------------------
+    # Object pose tracking (FoundationPose)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _run_foundationpose(
+        mesh_file: str,
+        depth_dir: str,
+        mask_dir: str,
+        frames_dir: str,
+        output_dir: str,
+        object_id: int = 0,
+        est_refine_iter: int = 10,
+        track_refine_iter: int = 10,
+        smooth_poses: bool = True,
+        auto_scale_search: bool = False,
+    ) -> None:
+        """Run FoundationPose v2 Docker pipeline."""
+        script = os.path.join(
+            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools",
+            "foundationpose", "run_video_pose.sh"
+        )
+        script = os.path.normpath(script)
+
+        cmd = [
+            "bash", script,
+            "--mesh-file", mesh_file,
+            "--depth-dir", depth_dir,
+            "--mask-dir", mask_dir,
+            "--frames-dir", frames_dir,
+            "--output-dir", output_dir,
+            "--object-id", str(object_id),
+            "--est-refine-iter", str(est_refine_iter),
+            "--track-refine-iter", str(track_refine_iter),
+        ]
+        if smooth_poses:
+            cmd.append("--smooth-poses")
+        if not auto_scale_search:
+            cmd.append("--no-auto-scale-search")
+        subprocess.run(cmd, check=True)
+
+    @staticmethod
+    def _load_fp_poses(pose_dir: str, canonical_mesh_path: str) -> ObjectPoseSequence:
+        """Load FoundationPose output poses."""
+        txt_files = sorted(
+            f for f in os.listdir(pose_dir) if f.endswith(".txt")
+        )
+        poses = []
+        for fname in txt_files:
+            pose = np.loadtxt(os.path.join(pose_dir, fname))
+            if pose.shape == (4, 4):
+                poses.append(pose)
+            else:
+                poses.append(pose.reshape(4, 4))
+
+        poses_4x4 = np.stack(poses, axis=0) if poses else np.zeros((0, 4, 4))
+
+        return ObjectPoseSequence(
+            poses_4x4=poses_4x4,
+            canonical_mesh_path=canonical_mesh_path,
+            coord_sys=CoordSys.OPENCV,
+        )

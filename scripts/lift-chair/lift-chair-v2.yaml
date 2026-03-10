@@ -1,0 +1,45 @@
+# ============================================================================
+# lift-chair v2 — SAM3D object reconstruction pipeline
+# ============================================================================
+# Usage:
+#   python -m mocap_hoi4d run scripts/lift-chair/lift-chair-v2.yaml
+#   python -m mocap_hoi4d run scripts/lift-chair/lift-chair-v2.yaml coarse_align.depth_align.align_iters=200
+# ============================================================================
+
+video_path: assets/lift-chair.mp4
+output_root: outputs/lift-chair-v2
+
+smpl_model_path: ~/work/assets/smpl-models
+smpl_model_type: smplx
+gender: neutral
+fps: 30.0
+device: cuda
+
+preprocessing:
+  backend: sam3_moge
+  sam3_moge:
+    sam3_checkpoint: ~/work/hf-assets/sam3/sam3.pt
+    moge_checkpoint: ~/work/hf-assets/moge-2-vitl-normal/model.pt
+    human_prompt: person
+    object_prompt: chair
+
+human_recon:
+  backend: sam3d_mhr
+  sam3d_mhr:
+    hamer_dir: hamer
+
+object_recon:
+  backend: sam3d
+
+coarse_align:
+  backend: depth_align
+
+contact_opt:
+  backend: default
+  human_contact_mesh: assets/lift-char-480p-human_contact.obj
+  object_contact_mesh: assets/lift-char-480p-object_contact.ply
+
+physical_sim:
+  backend: isaacgym
+  isaacgym:
+    conda_env: ~/work/envs/isaacgym

@@ -1,0 +1,140 @@
+# ============================================================================
+# mocap-hoi4d  default configuration
+# ============================================================================
+# Override any value via CLI:
+#   python -m mocap_hoi4d run [config.yaml] coarse_align.depth_align.align_iters=200
+# ============================================================================
+
+# ── Global / shared ─────────────────────────────────────────────────
+video_path: ""
+output_root: ""
+
+smpl_model_path: "~/work/assets/smpl-models"
+smpl_model_type: smplx            # smpl | smplx
+gender: neutral                   # neutral | male | female
+fps: 30.0
+device: cuda
+
+# ── Stages to run (null = all) ──────────────────────────────────────
+stages: null     # e.g. [preprocessing, human_recon]
+
+# ── Preprocessing ───────────────────────────────────────────────────
+preprocessing:
+  backend: sam3_moge
+
+  sam3_moge:
+    sam3_checkpoint: ""
+    moge_checkpoint: ""
+    human_prompt: person
+    object_prompt: object
+    preextracted_frames_dir: null
+    smooth_depths: true
+
+# ── Human Reconstruction ────────────────────────────────────────────
+human_recon:
+  backend: sam3d_mhr
+
+  sam3d_mhr:
+    hamer_dir: ""
+    num_betas: 10
+    batch_size: 256
+    save_preview: true
+
+  gvhmr:
+    conda_env: "~/work/envs/gvhmr"
+
+# ── Object Reconstruction ──────────────────────────────────────────
+object_recon:
+  backend: sam3d
+
+  # External canonical mesh (if provided, skip reconstruction)
+  canonical_mesh_path: null
+  mesh_scale: null
+
+  sam3d:
+    frame_index: 0
+    object_id: 0
+
+  hy3d: {}
+
+# ── Coarse Alignment ───────────────────────────────────────────────
+coarse_align:
+  backend: depth_align
+
+  depth_align:
+    # Human alignment
+    align_iters: 100
+    align_lr: 0.01
+    temporal_init: true
+    temporal_smooth_weight: 0.05
+    reproj_weight: 2.0
+    reproj_sigma: 3.0
+    optimize_all_params: true
+    pose_lr_factor: 0.5
+    pose_reg_weight: 0.05
+    joint2d_weight: 0.02
+    smooth_global_orient: true
+    global_orient_smooth_alpha: 0.8
+    smooth_pose: true
+    pose_smooth_alpha: 0.1
+    preview_renderer: sam3d
+    # Object tracking (FoundationPose)
+    object_id: 0
+    est_refine_iter: 10
+    track_refine_iter: 10
+    smooth_object_poses: true
+    auto_scale_search: false
+
+# ── Contact Optimization ───────────────────────────────────────────
+contact_opt:
+  backend: default
+
+  # Contact annotation meshes
+  human_contact_mesh: ""
+  object_contact_mesh: ""
+
+  default:
+    num_iters: 300
+    hand_refine_iters: 200
+    optimize_hand_pose: true
+    freeze_global_and_lower: false
+    max_obj_vertices: 5000
+    w_contact: 50.0
+    w_penetration: 10.0
+    w_depth_human: 1.0
+    w_depth_object: 1.0
+    w_temporal_smpl: 0.5
+    w_temporal_obj: 0.5
+    render_preview: true
+
+# ── Physical Simulation ────────────────────────────────────────────
+physical_sim:
+  backend: isaacgym
+
+  isaacgym:
+    conda_env: "~/work/envs/isaacgym"
+    mode: all             # prepare | train | test | export | all
+    checkpoint: null
+    num_envs: 512
+    episode_length: 150
+    dynamic_object: true
+    obj_ref_kp: 0.0
+    obj_ref_kd: 0.0
+    obj_ref_kp_orient: 0.0
+    obj_ref_kd_orient: 0.0
+    contact_reward_weight: 0.2
+    contact_warmup_steps: 3
+    max_depenetration_velocity: 5.0
+    num_position_iterations: 8
+    init_settle_steps: 30
+    action_scale_factor: 0.5
+    vel_reward_weight: 0.10
+    hand_orient_weight_scale: 0.3
+    hand_pos_related_weight_scale: 0.5
+    obj_reward_term_threshold: 0.1
+    obj_reward_term_steps: 5
+    manually_fix_around_x_degrees: null
+    l_leg_freeze_until_frame: 0
+    r_leg_freeze_until_frame: 0
+    video_interval: 500
+    video_layout: front
