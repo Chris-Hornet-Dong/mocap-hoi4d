@@ -38,16 +38,16 @@ class DepthAlignParams:
     """
 
     # Human alignment options
-    align_iters: int = 200
-    align_lr: float = 0.005
+    align_iters: int = 500
+    align_lr: float = 0.01
     temporal_init: bool = True
-    temporal_smooth_weight: float = 0.0
-    reproj_weight: float = 0.0
+    temporal_smooth_weight: float = 0.1
+    reproj_weight: float = 2.0
     reproj_sigma: float = 3.0
     optimize_all_params: bool = False
-    pose_lr_factor: float = 0.1
-    pose_reg_weight: float = 0.01
-    joint2d_weight: float = 0.0
+    pose_lr_factor: float = 0.5
+    pose_reg_weight: float = 0.05
+    joint2d_weight: float = 0.02
 
     # Smoothing
     smooth_global_orient: bool = True
@@ -89,6 +89,7 @@ class CoarseAlignConfig:
     video_path: str = ""
     output_dir: str = ""
     device: str = "cuda"
+    overwrite: bool = False
 
     # ── Backend selection ──────────────────────────────────────────────
     backend: str = "depth_align"

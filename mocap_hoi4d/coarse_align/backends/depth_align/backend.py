@@ -19,6 +19,7 @@ import warnings
 import numpy as np
 
 from mocap_hoi4d.core.registry import register
+from mocap_hoi4d.core.stage_state import has_file, has_nonempty_dir, clear_outputs
 from mocap_hoi4d.core.types import CoordSys, ObjectPoseSequence
 from mocap_hoi4d.core.io import load_smpl_params
 from mocap_hoi4d.coarse_align.api import CoarseAlignConfig, CoarseAlignOutput
@@ -34,24 +35,36 @@ class DepthAlignBackend:
 
         os.makedirs(config.output_dir, exist_ok=True)
 
-        # ── Step 1: Human SMPL alignment ──────────────────────────────
         aligned_file = os.path.join(config.output_dir, "smpl_params_aligned.npz")
-        if not os.path.exists(aligned_file):
-            self._run_human_alignment(config, params)
-        else:
-            warnings.warn(f"SMPL alignment file already exists: '{aligned_file}'. Skip")
+        fp_dir = os.path.join(config.output_dir, "foundationpose_pose")
+        fp_poses_dir_smooth = os.path.join(fp_dir, "debug", "ob_in_cam_gl_smoothed")
+        fp_poses_dir_raw = os.path.join(fp_dir, "debug", "ob_in_cam_gl")
 
-        smpl_params = load_smpl_params(aligned_file)
-        smpl_params.coord_sys = CoordSys.OPENCV
+        # ── Overwrite / skip logic ────────────────────────────────────
+        human_done = has_file(aligned_file)
+        object_done = (
+            not config.canonical_mesh_path
+            or has_nonempty_dir(fp_poses_dir_smooth, suffixes=[".txt"])
+            or has_nonempty_dir(fp_poses_dir_raw, suffixes=[".txt"])
+        )
+        all_done = human_done and object_done
 
-        # ── Step 2: Object pose tracking (FoundationPose) ─────────────
+        if all_done and not config.overwrite:
+            warnings.warn(
+                f"[coarse_align/depth_align] outputs already exist under '{config.output_dir}', skipping. "
+                "Set overwrite=true to re-run."
+            )
+            return self._load_output(config, aligned_file, fp_dir)
+
+        if config.overwrite:
+            clear_outputs(aligned_file, fp_dir)
+
+        # ── Step 1: Object pose tracking (FoundationPose) ─────────────
         object_poses = None
         object_pose_dir = None
         canonical_mesh = config.canonical_mesh_path or None
 
         if config.canonical_mesh_path and config.object_masks_dir:
-            fp_dir = os.path.join(config.output_dir, "foundationpose_pose")
-
             self._run_foundationpose(
                 mesh_file=config.canonical_mesh_path,
                 depth_dir=config.depth_dir,
@@ -65,12 +78,51 @@ class DepthAlignBackend:
                 auto_scale_search=params.auto_scale_search,
             )
 
-            # Load tracked poses
-            object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_smoothed")
+            # Load tracked poses (already converted to OpenGL by run_video_pose.sh)
+            object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl_smoothed")
             if not os.path.isdir(object_pose_dir):
-                object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam")
+                object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl")
 
             object_poses = self._load_fp_poses(object_pose_dir, config.canonical_mesh_path)
+
+        # ── Step 2: Human SMPL alignment ──────────────────────────────
+        if not has_file(aligned_file) or config.overwrite:
+            self._run_human_alignment(config, params)
+        else:
+            warnings.warn(f"SMPL alignment file already exists: '{aligned_file}'. Skip")
+
+        smpl_params = load_smpl_params(aligned_file)
+        smpl_params.coord_sys = CoordSys.OPENGL
+
+        return CoarseAlignOutput(
+            smpl_params=smpl_params,
+            smpl_params_file=aligned_file,
+            object_poses=object_poses,
+            object_pose_dir=object_pose_dir,
+            canonical_mesh_path=canonical_mesh,
+        )
+
+    # ------------------------------------------------------------------
+    # Output loading helper
+    # ------------------------------------------------------------------
+
+    def _load_output(self, config: CoarseAlignConfig, aligned_file: str, fp_dir: str) -> CoarseAlignOutput:
+        """Build output from existing on-disk results (skip path)."""
+        smpl_params = load_smpl_params(aligned_file)
+        smpl_params.coord_sys = CoordSys.OPENGL
+
+        object_poses = None
+        object_pose_dir = None
+        canonical_mesh = config.canonical_mesh_path or None
+
+        if config.canonical_mesh_path:
+            object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl_smoothed")
+            if not os.path.isdir(object_pose_dir):
+                object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl")
+            if os.path.isdir(object_pose_dir):
+                object_poses = self._load_fp_poses(object_pose_dir, config.canonical_mesh_path)
+            else:
+                object_pose_dir = None
 
         return CoarseAlignOutput(
             smpl_params=smpl_params,
@@ -187,5 +239,5 @@ class DepthAlignBackend:
         return ObjectPoseSequence(
             poses_4x4=poses_4x4,
             canonical_mesh_path=canonical_mesh_path,
-            coord_sys=CoordSys.OPENCV,
+            coord_sys=CoordSys.OPENGL,  # The pose matrix is already converted to OPENGL.
         )

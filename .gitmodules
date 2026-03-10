@@ -1,0 +1,6 @@
+[submodule "external/hamer"]
+	path = external/hamer
+	url = https://github.com/geopavlakos/hamer.git
+[submodule "external/FoundationPose"]
+	path = external/FoundationPose
+	url = https://github.com/chaiyujin/FoundationPose.git

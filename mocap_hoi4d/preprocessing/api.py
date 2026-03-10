@@ -30,8 +30,9 @@ class Sam3MogeParams:
     moge_checkpoint: str = ""
     human_prompt: str = "person"
     object_prompt: str = "object"
+    human_obj_id: int = 0               # SAM3 may produce multiple objects; pick this one for human
+    object_obj_id: int = 0              # SAM3 may produce multiple objects; pick this one for object
     preextracted_frames_dir: Optional[str] = None
-    smooth_depths: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -47,6 +48,7 @@ class PreprocessingConfig:
     output_dir: str = ""
     fps: float = 0.0
     device: str = "cuda"
+    overwrite: bool = False
 
     # ── Backend selection ──────────────────────────────────────────────
     backend: str = "sam3_moge"

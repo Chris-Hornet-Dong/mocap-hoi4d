@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # coarse_align/backends/depth_align/foundationpose → depth_align → backends → coarse_align → mocap_hoi4d → project root
 MOCAP_HOI4D_DIR_DEFAULT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 PROJECT_ROOT_DEFAULT="$(cd "${MOCAP_HOI4D_DIR_DEFAULT}/.." && pwd)"
-FOUNDATIONPOSE_DIR_DEFAULT="${PROJECT_ROOT_DEFAULT}/FoundationPose"
+FOUNDATIONPOSE_DIR_DEFAULT="${PROJECT_ROOT_DEFAULT}/external/FoundationPose"
 
 IMAGE_NAME="foundationpose"
 MOCAP_HOI4D_DIR="${MOCAP_HOI4D_DIR_DEFAULT}"
@@ -24,7 +24,6 @@ TRACK_REFINE_ITER="5"
 DEBUG_LEVEL="0"
 SCENE_NAME="scene_from_video"
 VIS_FPS="30"
-VIS_MODE="bbox"
 SMOOTH_POSES="0"
 SMOOTH_METHOD="centered"
 SMOOTH_WINDOW_SIZE="7"
@@ -64,7 +63,6 @@ Optional:
   --est-refine-iter     FoundationPose registration refine iters (default: 5)
   --track-refine-iter   FoundationPose tracking refine iters (default: 2)
   --debug               FoundationPose debug level (default: 0; headless-safe)
-  --vis-mode            Visualization mode: bbox (fast) or rendered (slower) (default: bbox)
   --vis-fps             FPS for exported overlay mp4 (default: 30)
   --smooth-poses        Enable post-process pose smoothing before visualization
   --smooth-method       Smoothing method: centered (no-lag) or ema (default: centered)
@@ -77,9 +75,10 @@ Optional:
   --scale-steps         Number of scale candidates (default: 9)
 
 Outputs:
-  - Per-frame pose txt:     <output-dir>/debug/ob_in_cam (or ob_in_cam_smoothed)
-  - Auto-scale report:      <output-dir>/debug/mesh_autoscaled.json (if auto-scale enabled)
-  - Per-frame posed meshes: <output-dir>/posed_meshes_flipped/*.ply (Y/Z flipped)
+  - Per-frame pose txt (OpenCV): <output-dir>/debug/ob_in_cam
+  - Per-frame pose txt (OpenGL): <output-dir>/debug/ob_in_cam_gl (or ob_in_cam_gl_smoothed)
+  - Auto-scale report:           <output-dir>/debug/mesh_autoscaled.json (if auto-scale enabled)
+  - Per-frame posed meshes:      <output-dir>/posed_meshes/*.ply (OpenGL convention)
 
 Example:
   bash mocap_hoi4d/tools/foundationpose/run_video_pose.sh \
@@ -121,8 +120,6 @@ while [[ $# -gt 0 ]]; do
       TRACK_REFINE_ITER="$2"; shift 2 ;;
     --debug)
       DEBUG_LEVEL="$2"; shift 2 ;;
-    --vis-mode)
-      VIS_MODE="$2"; shift 2 ;;
     --vis-fps)
       VIS_FPS="$2"; shift 2 ;;
     --smooth-poses)
@@ -270,42 +267,61 @@ python run_demo.py \
   --debug '$DEBUG_LEVEL' \
   --debug_dir '$OUTPUT_DIR/debug'
 
-POSE_DIR_FOR_VIS='$OUTPUT_DIR/debug/ob_in_cam'
+# Convert ob_in_cam poses from OpenCV convention to OpenGL convention
+python '$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/convert_poses_opencv_to_opengl.py' \
+  --input-dir '$OUTPUT_DIR/debug/ob_in_cam' \
+  --output-dir '$OUTPUT_DIR/debug/ob_in_cam_gl'
+
+POSE_DIR_FOR_VIS='$OUTPUT_DIR/debug/ob_in_cam_gl'
 if [[ '$SMOOTH_POSES' == '1' ]]; then
   python '$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/smooth_pose_sequence.py' \
-    --input-dir '$OUTPUT_DIR/debug/ob_in_cam' \
-    --output-dir '$OUTPUT_DIR/debug/ob_in_cam_smoothed' \
+    --input-dir '$OUTPUT_DIR/debug/ob_in_cam_gl' \
+    --output-dir '$OUTPUT_DIR/debug/ob_in_cam_gl_smoothed' \
     --method '$SMOOTH_METHOD' \
     --window-size '$SMOOTH_WINDOW_SIZE' \
     --alpha-trans '$SMOOTH_ALPHA_TRANS' \
     --alpha-rot '$SMOOTH_ALPHA_ROT'
-  POSE_DIR_FOR_VIS='$OUTPUT_DIR/debug/ob_in_cam_smoothed'
+  POSE_DIR_FOR_VIS='$OUTPUT_DIR/debug/ob_in_cam_gl_smoothed'
 fi
 
 python '$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/export_posed_meshes.py' \
   --mesh-file "\$MESH_FILE_FOR_FP" \
   --pose-dir "\$POSE_DIR_FOR_VIS" \
-  --output-dir '$OUTPUT_DIR/posed_meshes_flipped' \
-  --flip-yz
+  --output-dir '$OUTPUT_DIR/posed_meshes'
 
-python '$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/render_pose_track_vis.py' \
-  --mesh-file "\$MESH_FILE_FOR_FP" \
-  --scene-dir '$OUTPUT_DIR/$SCENE_NAME' \
-  --pose-dir "\$POSE_DIR_FOR_VIS" \
-  --output-dir '$OUTPUT_DIR/posed_meshes_flipped_vis' \
-  --vis-mode '$VIS_MODE' \
-  --fps '$VIS_FPS'
-echo '[run_video_pose] Done. Poses are in: $OUTPUT_DIR/debug/ob_in_cam'
-echo '[run_video_pose] Done. Posed meshes are in: $OUTPUT_DIR/posed_meshes_flipped'
+echo '[run_video_pose] Done. Poses (OpenCV): $OUTPUT_DIR/debug/ob_in_cam'
+echo '[run_video_pose] Done. Poses (OpenGL): \$POSE_DIR_FOR_VIS'
+echo '[run_video_pose] Done. Posed meshes: $OUTPUT_DIR/posed_meshes'
 echo '[run_video_pose] Mesh used for pose: \$MESH_FILE_FOR_FP'
 "
 
-# if command -v ffmpeg >/dev/null 2>&1; then
-#   ffmpeg -y \
-#     -framerate "$VIS_FPS" \
-#     -pattern_type glob -i "$OUTPUT_DIR/debug/track_vis/*.png" \
-#     -c:v libx264 -pix_fmt yuv420p \
-#     "$OUTPUT_DIR/debug/track_vis.mp4"
-# else
-#   echo '[run_video_pose] WARNING: ffmpeg not found on host, skipping mp4 export.'
-# fi
+# ---- Determine MESH_FILE_FOR_FP and POSE_DIR_FOR_VIS on the host ----
+MESH_FILE_FOR_FP="$MESH_FILE"
+if [[ "$AUTO_SCALE_SEARCH" == "1" && -f "$OUTPUT_DIR/mesh_autoscaled.ply" ]]; then
+  MESH_FILE_FOR_FP="$OUTPUT_DIR/mesh_autoscaled.ply"
+fi
+
+POSE_DIR_FOR_VIS="$OUTPUT_DIR/debug/ob_in_cam_gl"
+if [[ "$SMOOTH_POSES" == "1" && -d "$OUTPUT_DIR/debug/ob_in_cam_gl_smoothed" ]]; then
+  POSE_DIR_FOR_VIS="$OUTPUT_DIR/debug/ob_in_cam_gl_smoothed"
+fi
+
+# ---- Visualization using pyrender (runs on host, not in Docker) ----
+echo "[run_video_pose] Rendering overlay frames with pyrender ..."
+python "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/render_pose_track_vis.py" \
+  --mesh-file "$MESH_FILE_FOR_FP" \
+  --scene-dir "$OUTPUT_DIR/$SCENE_NAME" \
+  --pose-dir "$POSE_DIR_FOR_VIS" \
+  --output-dir "$OUTPUT_DIR/posed_meshes_vis" \
+  --fps "$VIS_FPS"
+
+if command -v ffmpeg >/dev/null 2>&1; then
+  ffmpeg -y \
+    -framerate "$VIS_FPS" \
+    -pattern_type glob -i "$OUTPUT_DIR/posed_meshes_vis/*.png" \
+    -c:v libx264 -pix_fmt yuv420p \
+    "$OUTPUT_DIR/posed_vis.mp4"
+else
+  echo '[run_video_pose] WARNING: ffmpeg not found on host, skipping mp4 export.'
+fi
+

@@ -54,6 +54,7 @@ class ObjectReconConfig:
     output_dir: str = ""
     video_path: str = ""
     device: str = "cuda"
+    overwrite: bool = False
 
     # ── Shared object settings ─────────────────────────────────────────
     canonical_mesh_path: Optional[str] = None

@@ -32,7 +32,6 @@ print('  core.mesh_utils: OK')
 mods = [
     'mocap_hoi4d.preprocessing.backends.sam3_moge.sam3_masks',
     'mocap_hoi4d.preprocessing.backends.sam3_moge.moge_depths',
-    'mocap_hoi4d.preprocessing.backends.sam3_moge.smooth_depths',
     'mocap_hoi4d.human_recon.backends.sam3d_mhr.sam3d_body',
     'mocap_hoi4d.object_recon.backends.sam3d.backend',
     'mocap_hoi4d.object_recon.backends.hy3d.backend',

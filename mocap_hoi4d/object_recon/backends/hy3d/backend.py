@@ -10,8 +10,10 @@ Object pose tracking (FoundationPose) is handled by the coarse_align stage.
 from __future__ import annotations
 
 import os
+import warnings
 
 from mocap_hoi4d.core.registry import register
+from mocap_hoi4d.core.stage_state import has_file, clear_outputs
 from mocap_hoi4d.core.mesh_utils import scale_mesh
 from mocap_hoi4d.object_recon.api import ObjectReconConfig, ObjectReconOutput
 
@@ -33,10 +35,21 @@ class Hy3dBackend:
         os.makedirs(config.output_dir, exist_ok=True)
 
         canon_mesh = config.canonical_mesh_path
+        scaled_mesh = os.path.join(config.output_dir, "scaled_mesh.ply")
+
+        # ── Overwrite / skip logic ────────────────────────────────────
+        if config.mesh_scale is not None and has_file(scaled_mesh) and not config.overwrite:
+            warnings.warn(
+                f"[object_recon/hy3d] output already exists: '{scaled_mesh}', skipping. "
+                "Set overwrite=true to re-run."
+            )
+            return ObjectReconOutput(canonical_mesh_path=scaled_mesh)
+
+        if config.overwrite:
+            clear_outputs(scaled_mesh)
 
         # Scale if needed
         if config.mesh_scale is not None:
-            scaled_mesh = os.path.join(config.output_dir, "scaled_mesh.ply")
             scale_mesh(canon_mesh, scaled_mesh, config.mesh_scale)
             canon_mesh = scaled_mesh
 

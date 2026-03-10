@@ -200,10 +200,15 @@ class MaskSet:
     Attributes
     ----------
     masks_dir : directory containing binary mask images.
+        Mask files follow the naming convention
+        ``frame_{idx:05d}_obj_{obj_id:04d}.png``.
     entity_name : semantic label (e.g. ``"human"``, ``"chair"``).
     num_frames : number of mask frames.
+    obj_id : which object instance to use when the mask directory contains
+        multiple objects.  ``None`` means "use all / merge".
     """
 
     masks_dir: str
     entity_name: str
     num_frames: int
+    obj_id: int | None = None

@@ -87,6 +87,7 @@ class PhysicalSimConfig:
     object_poses_dir: str = ""
     output_dir: str = ""
     device: int = 0
+    overwrite: bool = False
 
     # ── Backend selection ──────────────────────────────────────────────
     backend: str = "isaacgym"

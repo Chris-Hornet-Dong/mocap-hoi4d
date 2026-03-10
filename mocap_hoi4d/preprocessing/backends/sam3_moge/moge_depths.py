@@ -94,7 +94,13 @@ class MoGe2Inference:
                 fov_x = data["fov_x"].item()
 
             out_npz = os.path.join(output_dir, f"frame_{iframe:06d}.npz")
-            np.savez_compressed(out_npz, **{k: v.cpu().numpy() for k, v in data.items()})
+            arrays = {k: v.cpu().numpy() for k, v in data.items()}
+            np.savez_compressed(out_npz, **arrays)
+
+            # Save per-frame intrinsics as a separate txt (3×3 matrix)
+            K = arrays["intrinsics_denormalized"].reshape(3, 3)
+            out_txt = os.path.join(output_dir, f"frame_{iframe:06d}_K.txt")
+            np.savetxt(out_txt, K, fmt="%.10f")
 
             iframe += 1
             if pbar is not None:

@@ -12,7 +12,7 @@ import trimesh
 import nvdiffrast.torch as dr
 
 # coarse_align/backends/depth_align/foundationpose/ → depth_align → backends → coarse_align → mocap_hoi4d → project_root
-foundationpose_dir = Path(__file__).resolve().parents[5] / "FoundationPose"
+foundationpose_dir = Path(__file__).resolve().parents[5] / "external" / "FoundationPose"
 if str(foundationpose_dir) not in sys.path:
     sys.path.insert(0, str(foundationpose_dir))
 

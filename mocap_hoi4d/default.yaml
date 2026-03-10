@@ -18,6 +18,9 @@ device: cuda
 # ── Stages to run (null = all) ──────────────────────────────────────
 stages: null     # e.g. [preprocessing, human_recon]
 
+# ── Overwrite existing results ──────────────────────────────────────
+overwrite: false  # Set true to force re-run all stages even if outputs exist
+
 # ── Preprocessing ───────────────────────────────────────────────────
 preprocessing:
   backend: sam3_moge
@@ -27,8 +30,9 @@ preprocessing:
     moge_checkpoint: ""
     human_prompt: person
     object_prompt: object
+    human_obj_id: 0
+    object_obj_id: 0
     preextracted_frames_dir: null
-    smooth_depths: true
 
 # ── Human Reconstruction ────────────────────────────────────────────
 human_recon:
@@ -37,7 +41,7 @@ human_recon:
   sam3d_mhr:
     model_path: "~/work/hf-assets/sam-3d-body-dinov3"
     sam_3d_body_dir: "~/work/sam/sam-3d-body"
-    hamer_dir: ""
+    hamer_dir: "external/hamer"
     num_betas: 10
     batch_size: 256
     save_preview: true

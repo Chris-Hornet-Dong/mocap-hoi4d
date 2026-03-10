@@ -72,11 +72,12 @@ class ContactOptConfig:
     object_mask_dir: str = ""
     frames_dir: str = ""
 
-    # Hand keypoints (from human_recon HaMeR)
-    hand_keypoints_file: str = ""
+    # HaMeR hand parameters (from human_recon HaMeR)
+    hamer_hand_file: str = ""
 
     output_dir: str = ""
     device: str = "cuda"
+    overwrite: bool = False
 
     # ── Backend selection ──────────────────────────────────────────────
     backend: str = "default"

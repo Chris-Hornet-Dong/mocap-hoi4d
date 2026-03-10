@@ -115,18 +115,20 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
         stage_cfg = cfg.preprocessing
         backend_name = stage_cfg.backend
 
+        preproc_output_dir = os.path.join(output_root, "preprocessed")
         preproc_cfg = PreprocessingConfig(
             video_path=cfg.video_path,
-            output_dir=output_root,
+            output_dir=preproc_output_dir,
             fps=cfg.fps,
             device=cfg.device,
+            overwrite=cfg.get("overwrite", False),
             backend=backend_name,
             sam3_moge=Sam3MogeParams(
                 **OmegaConf.to_container(stage_cfg.get("sam3_moge", {}), resolve=True),
             ),
         )
         result.preprocessing_output = run_preproc(preproc_cfg)
-        print(f"✓ Preprocessing complete → {output_root}")
+        print(f"✓ Preprocessing complete → {preproc_output_dir}")
 
     # ── Stage 2a: Human Reconstruction ──────────────────────────────
     if "human_recon" in stages:
@@ -138,16 +140,18 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
         backend_name = stage_cfg.backend
         preproc = result.preprocessing_output
 
+        preproc_dir = os.path.join(output_root, "preprocessed")
         human_cfg = HumanReconConfig(
-            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(output_root, "frames"),
-            human_masks_dir=preproc.human_masks.masks_dir if preproc else os.path.join(output_root, "masks", "human"),
-            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(output_root, "depths"),
+            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(preproc_dir, "frames"),
+            human_masks_dir=preproc.human_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "human"),
+            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(preproc_dir, "depths"),
             output_dir=os.path.join(output_root, "human_recon"),
             video_path=cfg.video_path,
             smpl_model_path=cfg.smpl_model_path,
             smpl_model_type=cfg.smpl_model_type,
             gender=cfg.gender,
             device=cfg.device,
+            overwrite=cfg.get("overwrite", False),
             backend=backend_name,
             sam3d_mhr=Sam3dMhrParams(
                 **OmegaConf.to_container(stage_cfg.get("sam3d_mhr", {}), resolve=True),
@@ -169,13 +173,15 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
         backend_name = stage_cfg.backend
         preproc = result.preprocessing_output
 
+        preproc_dir = os.path.join(output_root, "preprocessed")
         obj_cfg = ObjectReconConfig(
-            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(output_root, "frames"),
-            object_masks_dir=preproc.object_masks.masks_dir if preproc else os.path.join(output_root, "masks", "object"),
-            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(output_root, "depths"),
+            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(preproc_dir, "frames"),
+            object_masks_dir=preproc.object_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "object"),
+            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(preproc_dir, "depths"),
             output_dir=os.path.join(output_root, "object_recon"),
             video_path=cfg.video_path,
             device=cfg.device,
+            overwrite=cfg.get("overwrite", False),
             canonical_mesh_path=stage_cfg.get("canonical_mesh_path"),
             mesh_scale=stage_cfg.get("mesh_scale"),
             backend=backend_name,
@@ -210,19 +216,21 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             else (cfg.object_recon.get("canonical_mesh_path") or _infer_canonical_mesh(output_root))
         )
 
+        preproc_dir = os.path.join(output_root, "preprocessed")
         align_cfg = CoarseAlignConfig(
             smpl_params_file=smpl_params_file,
             smpl_model_path=cfg.smpl_model_path,
             smpl_model_type=cfg.smpl_model_type,
             gender=cfg.gender,
-            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(output_root, "depths"),
-            human_mask_dir=preproc.human_masks.masks_dir if preproc else os.path.join(output_root, "masks", "human"),
-            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(output_root, "frames"),
+            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(preproc_dir, "depths"),
+            human_mask_dir=preproc.human_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "human"),
+            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(preproc_dir, "frames"),
             canonical_mesh_path=canonical_mesh or "",
-            object_masks_dir=preproc.object_masks.masks_dir if preproc else os.path.join(output_root, "masks", "object"),
+            object_masks_dir=preproc.object_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "object"),
             video_path=cfg.video_path,
             output_dir=os.path.join(output_root, "coarse_align"),
             device=cfg.device,
+            overwrite=cfg.get("overwrite", False),
             backend=backend_name,
             depth_align=DepthAlignParams(
                 **OmegaConf.to_container(stage_cfg.get("depth_align", {}), resolve=True),
@@ -257,11 +265,12 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             else obj.canonical_mesh_path if obj
             else (cfg.object_recon.get("canonical_mesh_path") or _infer_canonical_mesh(output_root))
         )
-        hand_kp_file = (
-            human.hand_keypoints_file if human and human.hand_keypoints_file
-            else _infer_hand_keypoints_file(output_root)
+        hamer_hand_file = (
+            human.hamer_hand_file if human and human.hamer_hand_file
+            else _infer_hamer_hand_file(output_root)
         )
 
+        preproc_dir = os.path.join(output_root, "preprocessed")
         co_cfg = ContactOptConfig(
             smpl_params_file=aligned_smpl,
             smpl_model_path=cfg.smpl_model_path,
@@ -271,13 +280,14 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             object_mesh_file=canonical_mesh or "",
             human_contact_mesh=stage_cfg.get("human_contact_mesh", ""),
             object_contact_mesh=stage_cfg.get("object_contact_mesh", ""),
-            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(output_root, "depths"),
-            human_mask_dir=preproc.human_masks.masks_dir if preproc else os.path.join(output_root, "masks", "human"),
-            object_mask_dir=preproc.object_masks.masks_dir if preproc else os.path.join(output_root, "masks", "object"),
-            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(output_root, "frames"),
-            hand_keypoints_file=hand_kp_file,
+            depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(preproc_dir, "depths"),
+            human_mask_dir=preproc.human_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "human"),
+            object_mask_dir=preproc.object_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "object"),
+            frames_dir=preproc.frames.frames_dir if preproc else os.path.join(preproc_dir, "frames"),
+            hamer_hand_file=hamer_hand_file,
             output_dir=os.path.join(output_root, "contact_opt"),
             device=cfg.device,
+            overwrite=cfg.get("overwrite", False),
             backend=backend_name,
             default=DefaultContactOptParams(
                 **OmegaConf.to_container(stage_cfg.get("default", {}), resolve=True),
@@ -319,6 +329,7 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             object_poses_dir=opt_pose_dir,
             output_dir=os.path.join(output_root, "physical_sim"),
             device=0,  # GPU device index
+            overwrite=cfg.get("overwrite", False),
             backend=backend_name,
             isaacgym=IsaacGymParams(
                 **OmegaConf.to_container(stage_cfg.get("isaacgym", {}), resolve=True),
@@ -379,9 +390,12 @@ def _infer_object_pose_dir(output_root: str) -> str:
     )
 
 
-def _infer_hand_keypoints_file(output_root: str) -> str:
-    """Locate HaMeR hand keypoints file from human_recon."""
+def _infer_hamer_hand_file(output_root: str) -> str:
+    """Locate HaMeR hand parameters file from human_recon."""
     return _first_existing(
+        os.path.join(output_root, "human_recon", "hamer_hand.npz"),
+        # Legacy fallback paths
+        os.path.join(output_root, "human_recon", "hand_keypoints_hamer.npz"),
         os.path.join(output_root, "human_recon", "hamer_keypoints.json"),
         os.path.join(output_root, "human_recon", "hand_keypoints.json"),
     )

@@ -28,7 +28,7 @@ class Sam3dMhrParams:
 
     model_path: str = "~/work/hf-assets/sam-3d-body-dinov3"
     sam_3d_body_dir: str = "~/work/sam/sam-3d-body"
-    hamer_dir: str = ""
+    hamer_dir: str = "external/hamer"
     num_betas: int = 10
     batch_size: int = 256
     save_preview: bool = True
@@ -61,6 +61,7 @@ class HumanReconConfig:
     smpl_model_type: str = "smplx"
     gender: str = "neutral"
     device: str = "cuda"
+    overwrite: bool = False
 
     # ── Backend selection ──────────────────────────────────────────────
     backend: str = "sam3d_mhr"
@@ -84,8 +85,8 @@ class HumanReconOutput:
     # Optional: per-frame reconstructed meshes directory
     meshes_dir: Optional[str] = None
 
-    # HaMeR hand keypoints file (if HaMeR was run)
-    hand_keypoints_file: Optional[str] = None
+    # HaMeR hand parameters file (MANO params, if HaMeR was run)
+    hamer_hand_file: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

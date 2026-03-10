@@ -6,7 +6,7 @@
 #   python -m mocap_hoi4d run scripts/lift-chair/lift-chair.yaml coarse_align.depth_align.align_iters=200
 # ============================================================================
 
-video_path: assets/lift-chair.mp4
+video_path: assets/demo/lift-chair/video.mp4
 output_root: outputs/lift-chair
 
 smpl_model_path: ~/work/assets/smpl-models
@@ -21,14 +21,16 @@ preprocessing:
     sam3_checkpoint: ~/work/hf-assets/sam3/sam3.pt
     moge_checkpoint: ~/work/hf-assets/moge-2-vitl-normal/model.pt
     human_prompt: person
+    human_obj_id: 0
     object_prompt: chair
+    object_obj_id: 0
 
 human_recon:
   backend: sam3d_mhr
   sam3d_mhr:
     model_path: ~/work/hf-assets/sam-3d-body-dinov3
     sam_3d_body_dir: ~/work/sam/sam-3d-body
-    hamer_dir: hamer
+    hamer_dir: external/hamer
 
 object_recon:
   backend: sam3d
@@ -41,8 +43,8 @@ coarse_align:
 
 contact_opt:
   backend: default
-  human_contact_mesh: assets/lift-char-480p-human_contact.obj
-  object_contact_mesh: assets/lift-char-480p-object_contact.ply
+  human_contact_mesh: assets/demo/lift-chair/contact-human-smplx.obj
+  object_contact_mesh: assets/demo/lift-chair/contact-object-sam3do.ply
 
 physical_sim:
   backend: isaacgym

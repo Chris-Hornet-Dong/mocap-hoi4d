@@ -11,7 +11,7 @@ import torch
 import trimesh
 import nvdiffrast.torch as dr
 
-foundationpose_dir = Path(__file__).resolve().parents[4] / "FoundationPose"
+foundationpose_dir = Path(__file__).resolve().parents[4] / "external" / "FoundationPose"
 if str(foundationpose_dir) not in sys.path:
     sys.path.insert(0, str(foundationpose_dir))
 

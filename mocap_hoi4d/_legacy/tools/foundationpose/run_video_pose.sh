@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # _legacy/tools/foundationpose → _legacy/tools → _legacy → mocap_hoi4d → project root
 MOCAP_HOI4D_DIR_DEFAULT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 PROJECT_ROOT_DEFAULT="$(cd "${MOCAP_HOI4D_DIR_DEFAULT}/.." && pwd)"
-FOUNDATIONPOSE_DIR_DEFAULT="${PROJECT_ROOT_DEFAULT}/FoundationPose"
+FOUNDATIONPOSE_DIR_DEFAULT="${PROJECT_ROOT_DEFAULT}/external/FoundationPose"
 
 IMAGE_NAME="foundationpose"
 MOCAP_HOI4D_DIR="${MOCAP_HOI4D_DIR_DEFAULT}"

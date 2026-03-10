@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import cv2
@@ -21,6 +22,7 @@ import numpy as np
 import torch
 
 from mocap_hoi4d.core.registry import register
+from mocap_hoi4d.core.stage_state import has_file, clear_outputs
 from mocap_hoi4d.core.mesh_utils import center_mesh, scale_mesh
 from mocap_hoi4d.object_recon.api import ObjectReconConfig, ObjectReconOutput
 
@@ -34,6 +36,25 @@ class Sam3dBackend:
         params = config.sam3d
 
         sam3d_dir = os.path.join(config.output_dir, "sam3d_objects")
+
+        # Determine expected output path
+        scaled_mesh_path = os.path.join(config.output_dir, "scaled_mesh.ply")
+        canon_mesh_path = os.path.join(sam3d_dir, "object.ply")
+        expected_output = scaled_mesh_path if config.mesh_scale is not None else canon_mesh_path
+
+        # ── Overwrite / skip logic ────────────────────────────────────
+        # When an external mesh is provided it's cheap, skip check only
+        # applies to SAM3D reconstruction.
+        if not config.canonical_mesh_path:
+            if has_file(expected_output) and not config.overwrite:
+                warnings.warn(
+                    f"[object_recon/sam3d] output already exists: '{expected_output}', skipping. "
+                    "Set overwrite=true to re-run."
+                )
+                return ObjectReconOutput(canonical_mesh_path=expected_output)
+
+            if config.overwrite:
+                clear_outputs(sam3d_dir, scaled_mesh_path)
 
         # Get canonical mesh
         if config.canonical_mesh_path:

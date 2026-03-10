@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import warnings
 
 from mocap_hoi4d.core.registry import register
+from mocap_hoi4d.core.stage_state import has_file, clear_outputs
 from mocap_hoi4d.core.types import CoordSys
 from mocap_hoi4d.core.io import load_smpl_params
 from mocap_hoi4d.human_recon.api import HumanReconConfig, HumanReconOutput
@@ -31,6 +33,22 @@ class GvhmrBackend:
 
         gvhmr_dir = os.path.join(config.output_dir, "gvhmr")
         params_file = os.path.join(gvhmr_dir, "smpl_params_global.npz")
+
+        # ── Overwrite / skip logic ────────────────────────────────────
+        if has_file(params_file) and not config.overwrite:
+            warnings.warn(
+                f"[human_recon/gvhmr] output already exists: '{params_file}', skipping. "
+                "Set overwrite=true to re-run."
+            )
+            smpl_params = load_smpl_params(params_file)
+            smpl_params.coord_sys = CoordSys.OPENCV
+            return HumanReconOutput(
+                smpl_params=smpl_params,
+                smpl_params_file=params_file,
+            )
+
+        if config.overwrite:
+            clear_outputs(gvhmr_dir)
 
         self._run_gvhmr(
             video_path=config.video_path,

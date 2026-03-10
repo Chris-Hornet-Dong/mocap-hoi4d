@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import warnings
 
 from mocap_hoi4d.core.registry import register
+from mocap_hoi4d.core.stage_state import has_file, clear_outputs
 from mocap_hoi4d.core.types import CoordSys
 from mocap_hoi4d.core.io import load_smpl_params
 from mocap_hoi4d.physical_sim.api import PhysicalSimConfig, PhysicalSimOutput, IsaacGymParams
@@ -33,16 +35,34 @@ class IsaacGymBackend:
         conda_env = os.path.expanduser(params.conda_env)
         os.makedirs(config.output_dir, exist_ok=True)
 
+        exported_file = os.path.join(config.output_dir, "exported_smplx.npz")
+        video_path = os.path.join(config.output_dir, "test_rollout.mp4")
+        ckpt_dir = os.path.join(config.output_dir, "ckpt")
+
+        # ── Overwrite / skip logic ────────────────────────────────────
+        if has_file(exported_file) and not config.overwrite:
+            warnings.warn(
+                f"[physical_sim/isaacgym] output already exists: '{exported_file}', skipping. "
+                "Set overwrite=true to re-run."
+            )
+            smpl_params = load_smpl_params(exported_file)
+            smpl_params.coord_sys = CoordSys.OPENCV
+            return PhysicalSimOutput(
+                smpl_params=smpl_params,
+                smpl_params_file=exported_file,
+                video_path=video_path if os.path.exists(video_path) else None,
+                checkpoint_dir=ckpt_dir if os.path.exists(ckpt_dir) else None,
+            )
+
+        if config.overwrite:
+            clear_outputs(exported_file, video_path, ckpt_dir)
+
         modes = self._resolve_modes(params.mode, params)
 
         for mode in modes:
             self._run_mode(mode, config, params, conda_env)
 
-        # Locate outputs
-        exported_file = os.path.join(config.output_dir, "exported_smplx.npz")
-        video_path = os.path.join(config.output_dir, "test_rollout.mp4")
-        ckpt_dir = os.path.join(config.output_dir, "ckpt")
-
+        # Locate outputs — re-read after running
         # Load exported SMPL params if available
         if os.path.exists(exported_file):
             smpl_params = load_smpl_params(exported_file)

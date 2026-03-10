@@ -59,7 +59,7 @@ class DefaultContactOptBackend:
             w_depth_object=params.w_depth_object,
             w_temporal_smpl=params.w_temporal_smpl,
             w_temporal_obj=params.w_temporal_obj,
-            hand_keypoints_file=os.path.expanduser(config.hand_keypoints_file) if config.hand_keypoints_file else "",
+            hand_keypoints_file=os.path.expanduser(config.hamer_hand_file) if config.hamer_hand_file else "",
             render_preview=params.render_preview,
             device=config.device,
         )
@@ -73,9 +73,6 @@ class DefaultContactOptBackend:
             optimizer.render_preview_video()
 
         # Load output
-        output_params_file = os.path.join(config.output_dir, "smpl_params_optimized.npz")
-        output_pose_dir = os.path.join(config.output_dir, "object_poses")
-
         smpl_params = load_smpl_params(output_params_file)
         smpl_params.coord_sys = CoordSys.OPENCV
 

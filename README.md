@@ -2,7 +2,7 @@
 
 **Modular Human-Object Interaction Motion Capture Pipeline** — 从单目视频输入，经过六个阶段（预处理 → 人体重建 + 物体重建 → 粗对齐 → 接触优化 → 物理仿真），输出物理合理的 HOI 运动序列。
 
-> 版本: 2.0.0 · 配置: OmegaConf YAML · 坐标系: OPENCV (主通道) / OPENGL (渲染)
+> 版本: v0.2.0 · 配置: OmegaConf YAML · 坐标系: OPENCV / OPENGL
 
 ---
 
@@ -16,6 +16,7 @@
 - [Stage API 统一模式](#stage-api-统一模式)
 - [配置系统](#配置系统)
 - [数据流](#数据流)
+- [环境配置](#环境配置)
 - [CLI 用法](#cli-用法)
 - [Shell 脚本运行方式](#shell-脚本运行方式)
 - [各阶段详解](#各阶段详解)
@@ -133,6 +134,7 @@ mocap-hoi4d/
 │   │   ├── rotation.py               #   旋转表示转换 (axis-angle / matrix / quaternion)
 │   │   ├── smpl_utils.py             #   SMPL/SMPL-X 前向传播辅助
 │   │   ├── mesh_utils.py             #   Mesh 居中/缩放工具
+│   │   ├── stage_state.py            #   阶段输出复用/overwrite 辅助
 │   │   └── viz.py                    #   pyrender 渲染可视化
 │   │
 │   ├── preprocessing/                # Stage 1: 预处理
@@ -216,10 +218,11 @@ mocap-hoi4d/
 │   │   └── run.sh                    #   分阶段执行脚本（带跳过检测）
 │   └── list-backends.sh
 │
+├── external/                         # 外部依赖
+│   ├── hamer/                        #   HaMeR 手部估计 (git submodule)
+│   └── FoundationPose/               #   FoundationPose 物体位姿跟踪
 ├── assets/                           # 输入数据 (视频、接触标注 mesh 等)
-├── outputs/                          # 输出目录 (每个场景一个子目录)
-├── FoundationPose/                   # 外部依赖: FoundationPose
-└── hamer/                            # 外部依赖: HaMeR 手部估计
+└── outputs/                          # 输出目录 (每个场景一个子目录)
 ```
 
 ---
@@ -239,7 +242,7 @@ mocap-hoi4d/
 | `ContactAnnotation` | 接触区域标注 | `human_contact_mesh_path`, `object_contact_mesh_path` |
 | `FrameSequence` | RGB 帧序列 | `frames_dir`, `num_frames`, `fps`, `width`, `height` |
 | `DepthMaps` | 单目深度图序列 | `depth_dir`, `camera` |
-| `MaskSet` | 分割 mask 序列 | `masks_dir`, `entity_name`, `num_frames` |
+| `MaskSet` | 分割 mask 序列 | `masks_dir`, `entity_name`, `num_frames`, `obj_id` |
 
 ### `core/registry.py` — 后端注册
 
@@ -411,6 +414,7 @@ gender: neutral
 fps: 30.0
 device: cuda
 stages: null                    # null = 全部, 或 [preprocessing, human_recon, ...]
+overwrite: false                # true = 强制重新运行，忽略已有结果
 
 # 每个 stage 一个 section
 preprocessing:
@@ -514,6 +518,28 @@ _infer_optimized_pose_dir(output_root)   # → contact_opt/object_poses
 
 ---
 
+## 环境配置
+
+### 1. 克隆本仓库（含子模块）
+
+```bash
+git clone --recurse-submodules https://github.com/chaiyujin/mocap-hoi4d.git
+cd mocap-hoi4d
+
+# 如果已经克隆过但缺少子模块
+git submodule update --init --recursive
+```
+
+### 2. 其他外部依赖
+
+| 依赖 | 路径 | 说明 |
+|------|------|------|
+| **HaMeR** | `external/hamer/` | 手部姿态估计（git submodule） |
+| **FoundationPose** | `external/FoundationPose/` | 物体 6-DoF 位姿跟踪（git submodule） |
+| **SMPL-X 模型** | 由 `smpl_model_path` 配置 | SMPL/SMPL-X 身体模型，从 [SMPL-X 官网](https://smpl-x.is.tue.mpg.de/) 下载 |
+
+---
+
 ## CLI 用法
 
 ```bash
@@ -540,7 +566,7 @@ python -m mocap_hoi4d list-backends
 
 ## Shell 脚本运行方式
 
-`scripts/lift-chair/run.sh` 提供了分阶段执行的 shell 封装，支持跳过已完成阶段：
+`scripts/lift-chair/run.sh` 提供了分阶段执行的 shell 封装：
 
 ```bash
 # 默认运行（自动跳过已完成阶段）
@@ -553,11 +579,15 @@ bash scripts/lift-chair/run.sh --overwrite
 bash scripts/lift-chair/run.sh coarse_align.depth_align.align_iters=200
 ```
 
-跳过检测逻辑：
+跳过/覆盖逻辑由各 stage backend 内部实现：每个 backend 在 `run()` 入口检查关键输出文件是否已存在，若已存在且 `overwrite=false`（默认），则跳过计算直接返回已有结果。设置 `overwrite=true` 可强制重新运行：
 
-- `stage_done_file "$path"` — 检查特定输出文件是否存在
-- `stage_done_dir "$path"` — 检查目录非空
-- `--overwrite` 标志会跳过所有检测，强制重新运行
+```bash
+# CLI 覆盖
+python -m mocap_hoi4d run my.yaml overwrite=true
+
+# 或在 YAML 中设置
+overwrite: true
+```
 
 ---
 
@@ -592,8 +622,9 @@ bash scripts/lift-chair/run.sh coarse_align.depth_align.align_iters=200
 | `moge_checkpoint` | `""` | MoGe 模型权重 |
 | `human_prompt` | `"person"` | 人体分割提示词 |
 | `object_prompt` | `"object"` | 物体分割提示词 |
+| `human_obj_id` | `0` | SAM3 分割结果中人体使用的 obj_id |
+| `object_obj_id` | `0` | SAM3 分割结果中物体使用的 obj_id |
 | `preextracted_frames_dir` | `null` | 预提取帧目录 (跳过视频解码) |
-| `smooth_depths` | `true` | 是否平滑深度图 |
 
 **Output (`PreprocessingOutput`)**:
 | 字段 | 类型 |

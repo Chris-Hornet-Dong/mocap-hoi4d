@@ -993,7 +993,7 @@ class MHR2SMPL:
     def __init__(
         self,
         smpl_model: smplx.SMPLX,
-        mhr_in_cm: bool = True,
+        mhr_in_cm: bool = False,
         batch_size: int = 256,
         device: str | None = None,
     ):
