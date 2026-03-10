@@ -1,13 +1,13 @@
 #!/bin/bash
 # ============================================================================
-# mocap-hoi4d v2 Pipeline Script  (SAM3D 物体重建路线)
+# mocap-hoi4d Pipeline Script  (SAM3D 物体重建路线)
 # ============================================================================
 # 用法:
-#   bash scripts/lift-char/run-v2.sh                 # 运行全流程（跳过已完成阶段）
-#   bash scripts/lift-char/run-v2.sh --overwrite     # 强制重新运行所有阶段
+#   bash scripts/lift-chair/run.sh                 # 运行全流程（跳过已完成阶段）
+#   bash scripts/lift-chair/run.sh --overwrite     # 强制重新运行所有阶段
 #
 # 配置覆盖:
-#   bash scripts/lift-char/run-v2.sh coarse_align.depth_align.align_iters=200
+#   bash scripts/lift-chair/run.sh coarse_align.depth_align.align_iters=200
 # ============================================================================
 set -euo pipefail
 
@@ -25,8 +25,8 @@ done
 DIR=$(cd "$(dirname "$0")/../.."; pwd)
 cd "$DIR"
 
-CONFIG=scripts/lift-chair/lift-chair-v2.yaml
-OUTPUT_ROOT=outputs/lift-chair-v2
+CONFIG=scripts/lift-chair/lift-chair.yaml
+OUTPUT_ROOT=outputs/lift-chair
 
 # ── 结果检测辅助函数 ──────────────────────────────────────────────
 stage_done_file() {
@@ -51,6 +51,8 @@ else
     stages=[preprocessing] \
     "${EXTRA_OVERRIDES[@]}"
 fi
+
+exit
 
 # ── 阶段 2a: Human Reconstruction ─────────────────────────────────
 echo "════ Stage 2a: Human Reconstruction ════"

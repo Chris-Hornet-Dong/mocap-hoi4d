@@ -1,7 +1,7 @@
 """IsaacGym PPO-based physical simulation backend.
 
-Wraps the legacy ``_legacy.physical_tracking`` module which runs in a
-separate IsaacGym conda environment.
+Wraps the ``physical_tracking`` sub-package (co-located in this directory)
+which runs in a separate IsaacGym conda environment.
 
 Pipeline steps (modes)
 ----------------------
@@ -75,7 +75,7 @@ class IsaacGymBackend:
         """Run a single mode (prepare/train/test/export)."""
         cmd = [
             "conda", "run", "--prefix", conda_env, "--no-capture-output",
-            "python", "-m", "mocap_hoi4d._legacy.physical_tracking.main",
+            "python", "-m", "mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.main",
             mode,
             "--smpl-model-path", os.path.expanduser(config.smpl_model_path),
             "--output-dir", config.output_dir,

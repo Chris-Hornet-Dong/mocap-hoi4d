@@ -1,13 +1,13 @@
 # ============================================================================
-# lift-chair v2 — SAM3D object reconstruction pipeline
+# lift-chair — SAM3D object reconstruction pipeline
 # ============================================================================
 # Usage:
-#   python -m mocap_hoi4d run scripts/lift-chair/lift-chair-v2.yaml
-#   python -m mocap_hoi4d run scripts/lift-chair/lift-chair-v2.yaml coarse_align.depth_align.align_iters=200
+#   python -m mocap_hoi4d run scripts/lift-chair/lift-chair.yaml
+#   python -m mocap_hoi4d run scripts/lift-chair/lift-chair.yaml coarse_align.depth_align.align_iters=200
 # ============================================================================
 
 video_path: assets/lift-chair.mp4
-output_root: outputs/lift-chair-v2
+output_root: outputs/lift-chair
 
 smpl_model_path: ~/work/assets/smpl-models
 smpl_model_type: smplx
@@ -26,10 +26,15 @@ preprocessing:
 human_recon:
   backend: sam3d_mhr
   sam3d_mhr:
+    model_path: ~/work/hf-assets/sam-3d-body-dinov3
+    sam_3d_body_dir: ~/work/sam/sam-3d-body
     hamer_dir: hamer
 
 object_recon:
   backend: sam3d
+  sam3d:
+    sam3d_objects_dir: ~/work/sam/sam-3d-objects
+    config_path: ~/work/hf-assets/sam-3d-objects/checkpoints/pipeline.yaml
 
 coarse_align:
   backend: depth_align

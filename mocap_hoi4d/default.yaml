@@ -35,6 +35,8 @@ human_recon:
   backend: sam3d_mhr
 
   sam3d_mhr:
+    model_path: "~/work/hf-assets/sam-3d-body-dinov3"
+    sam_3d_body_dir: "~/work/sam/sam-3d-body"
     hamer_dir: ""
     num_betas: 10
     batch_size: 256
@@ -52,6 +54,8 @@ object_recon:
   mesh_scale: null
 
   sam3d:
+    sam3d_objects_dir: "~/work/sam/sam-3d-objects"
+    config_path: "~/work/hf-assets/sam-3d-objects/checkpoints/pipeline.yaml"
     frame_index: 0
     object_id: 0
 
@@ -63,20 +67,20 @@ coarse_align:
 
   depth_align:
     # Human alignment
-    align_iters: 100
-    align_lr: 0.01
+    align_iters: 200
+    align_lr: 0.005
     temporal_init: true
-    temporal_smooth_weight: 0.05
-    reproj_weight: 2.0
+    temporal_smooth_weight: 0.0
+    reproj_weight: 0.0
     reproj_sigma: 3.0
-    optimize_all_params: true
-    pose_lr_factor: 0.5
-    pose_reg_weight: 0.05
-    joint2d_weight: 0.02
+    optimize_all_params: false
+    pose_lr_factor: 0.1
+    pose_reg_weight: 0.01
+    joint2d_weight: 0.0
     smooth_global_orient: true
     global_orient_smooth_alpha: 0.8
     smooth_pose: true
-    pose_smooth_alpha: 0.1
+    pose_smooth_alpha: 0.8
     preview_renderer: sam3d
     # Object tracking (FoundationPose)
     object_id: 0

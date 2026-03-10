@@ -26,6 +26,8 @@ from ..core.registry import get_impl
 class Sam3dMhrParams:
     """Parameters specific to the ``sam3d_mhr`` backend."""
 
+    model_path: str = "~/work/hf-assets/sam-3d-body-dinov3"
+    sam_3d_body_dir: str = "~/work/sam/sam-3d-body"
     hamer_dir: str = ""
     num_betas: int = 10
     batch_size: int = 256

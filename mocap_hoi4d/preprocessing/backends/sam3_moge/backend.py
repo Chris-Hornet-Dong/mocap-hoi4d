@@ -6,20 +6,13 @@ Pipeline steps
 2. Run SAM3 segmentation → ``{output_dir}/masks/human/``, ``{output_dir}/masks/object/``
 3. Run MoGe monocular depth → ``{output_dir}/depths/``
 4. (Optional) Smooth depth maps
-
-This backend wraps the legacy tools:
-- ``_legacy.tools.get_video_masks``
-- ``_legacy.tools.get_video_depths``
-- ``_legacy.tools.smooth_video_depths``
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
-import shutil
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 from PIL import Image
@@ -56,8 +49,10 @@ class Sam3MogeBackend:
             self._extract_frames(config.video_path, frames_dir, config.fps)
 
         # Step 2: Run SAM3 segmentation
-        self._run_sam3_masks(
-            checkpoint=params.sam3_checkpoint,
+        from .sam3_masks import run_sam3_masks
+
+        run_sam3_masks(
+            checkpoint=os.path.expanduser(params.sam3_checkpoint),
             video_path=config.video_path,
             output_dir=os.path.join(config.output_dir, "masks"),
             human_prompt=params.human_prompt,
@@ -65,8 +60,10 @@ class Sam3MogeBackend:
         )
 
         # Step 3: Run MoGe depth estimation
-        self._run_moge_depths(
-            checkpoint=params.moge_checkpoint,
+        from .moge_depths import MoGe2Inference
+
+        moge = MoGe2Inference(path=os.path.expanduser(params.moge_checkpoint))
+        moge.get_video_depths(
             video_path=config.video_path,
             output_dir=depth_dir,
         )
@@ -74,8 +71,10 @@ class Sam3MogeBackend:
         # Step 4: Smooth depths (optional)
         smoothed_depth_dir = depth_dir
         if params.smooth_depths:
+            from .smooth_depths import smooth_video_depths
+
             smoothed_depth_dir = os.path.join(depth_dir, "smoothed")
-            self._smooth_depths(
+            smooth_video_depths(
                 input_dir=depth_dir,
                 mask_dirs=[human_mask_dir, object_mask_dir],
                 output_dir=smoothed_depth_dir,
@@ -122,92 +121,6 @@ class Sam3MogeBackend:
             cmd += ["-vf", f"fps={fps}"]
         cmd += [os.path.join(output_dir, "frame_%06d.png")]
         subprocess.run(cmd, check=True, capture_output=True)
-
-    @staticmethod
-    def _run_sam3_masks(
-        checkpoint: str,
-        video_path: str,
-        output_dir: str,
-        human_prompt: str,
-        object_prompt: str,
-    ) -> None:
-        """Run SAM3 segmentation.
-
-        Delegates to the legacy ``get_video_masks.py`` tool.
-        """
-        script = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools", "get_video_masks.py"
-        )
-        script = os.path.normpath(script)
-
-        if not os.path.exists(script):
-            raise FileNotFoundError(
-                f"Legacy tool not found: {script}. "
-                "Ensure mocap_hoi4d/_legacy/tools/ is present."
-            )
-
-        cmd = [
-            "python", script,
-            "--checkpoint-path", checkpoint,
-            "--video-path", video_path,
-            "--output_dir", output_dir,
-            "--human-prompt", human_prompt,
-            "--object-prompt", object_prompt,
-        ]
-        subprocess.run(cmd, check=True)
-
-    @staticmethod
-    def _run_moge_depths(
-        checkpoint: str,
-        video_path: str,
-        output_dir: str,
-    ) -> None:
-        """Run MoGe-2 monocular depth estimation.
-
-        Delegates to the legacy ``get_video_depths.py`` tool.
-        """
-        script = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools", "get_video_depths.py"
-        )
-        script = os.path.normpath(script)
-
-        if not os.path.exists(script):
-            raise FileNotFoundError(
-                f"Legacy tool not found: {script}. "
-                "Ensure mocap_hoi4d/_legacy/tools/ is present."
-            )
-
-        cmd = [
-            "python", script,
-            "--checkpoint-path", checkpoint,
-            "--video-path", video_path,
-            "--output-dir", output_dir,
-        ]
-        subprocess.run(cmd, check=True)
-
-    @staticmethod
-    def _smooth_depths(
-        input_dir: str,
-        mask_dirs: list[str],
-        output_dir: str,
-    ) -> None:
-        """Smooth depth maps using mask-guided temporal filtering."""
-        script = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools", "smooth_video_depths.py"
-        )
-        script = os.path.normpath(script)
-
-        if not os.path.exists(script):
-            raise FileNotFoundError(f"Legacy tool not found: {script}")
-
-        cmd = [
-            "python", script,
-            "--input-dir", input_dir,
-            "--output-dir", output_dir,
-        ]
-        for md in mask_dirs:
-            cmd += ["--mask-dir", md]
-        subprocess.run(cmd, check=True)
 
     @staticmethod
     def _get_camera_intrinsics(

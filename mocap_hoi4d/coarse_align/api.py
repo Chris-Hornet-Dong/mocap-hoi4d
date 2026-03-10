@@ -29,25 +29,31 @@ from ..core.registry import get_impl
 
 @dataclass
 class DepthAlignParams:
-    """Parameters specific to the ``depth_align`` backend."""
+    """Parameters specific to the ``depth_align`` backend.
+
+    The defaults match the original ``align_smpl_to_depths.py`` script:
+    translation-only alignment with temporal init/smoothing.
+    Set ``optimize_all_params=True`` and tune the extra weights
+    carefully before enabling full-param optimisation.
+    """
 
     # Human alignment options
-    align_iters: int = 100
-    align_lr: float = 0.01
+    align_iters: int = 200
+    align_lr: float = 0.005
     temporal_init: bool = True
-    temporal_smooth_weight: float = 0.05
-    reproj_weight: float = 2.0
+    temporal_smooth_weight: float = 0.0
+    reproj_weight: float = 0.0
     reproj_sigma: float = 3.0
-    optimize_all_params: bool = True
-    pose_lr_factor: float = 0.5
-    pose_reg_weight: float = 0.05
-    joint2d_weight: float = 0.02
+    optimize_all_params: bool = False
+    pose_lr_factor: float = 0.1
+    pose_reg_weight: float = 0.01
+    joint2d_weight: float = 0.0
 
     # Smoothing
     smooth_global_orient: bool = True
     global_orient_smooth_alpha: float = 0.8
     smooth_pose: bool = True
-    pose_smooth_alpha: float = 0.1
+    pose_smooth_alpha: float = 0.8
 
     # Preview
     preview_renderer: str = "sam3d"

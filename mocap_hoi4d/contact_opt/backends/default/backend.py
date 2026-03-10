@@ -1,17 +1,17 @@
 """Default contact optimization backend.
 
-Wraps the legacy ``_legacy.contact_opt`` module which provides:
+Uses the ``contact_opt_impl`` sub-package (migrated from ``_legacy.contact_opt``)
+which provides:
 - ``ContactOptConfig`` (the full detailed config dataclass)
 - ``ContactOptimizer`` (the optimization engine)
 
-This backend acts as an adapter between the new stage API and the legacy
+This backend acts as an adapter between the new stage API and the
 optimizer implementation.
 """
 
 from __future__ import annotations
 
 import os
-import sys
 
 from mocap_hoi4d.core.registry import register
 from mocap_hoi4d.core.types import CoordSys
@@ -21,26 +21,20 @@ from mocap_hoi4d.contact_opt.api import ContactOptConfig, ContactOptOutput
 
 @register("contact_opt", "default")
 class DefaultContactOptBackend:
-    """Contact optimization using the legacy optimizer."""
+    """Contact optimization using the optimizer."""
 
     def run(self, config: ContactOptConfig) -> ContactOptOutput:
         # Backend-specific params
         params = config.default
 
-        # Import the legacy optimizer
-        legacy_path = os.path.normpath(
-            os.path.join(os.path.dirname(__file__), "..", "..", "..", "_legacy")
-        )
-        if legacy_path not in sys.path:
-            sys.path.insert(0, os.path.dirname(legacy_path))
-
-        from mocap_hoi4d._legacy.contact_opt.optimizer import (
-            ContactOptConfig as LegacyConfig,
+        # Import the optimizer from the co-located implementation package
+        from .contact_opt_impl.optimizer import (
+            ContactOptConfig as ImplConfig,
             ContactOptimizer,
         )
 
-        # Build legacy config from our stage config + backend params
-        legacy_cfg = LegacyConfig(
+        # Build impl config from our stage config + backend params
+        impl_cfg = ImplConfig(
             smpl_params_file=os.path.expanduser(config.smpl_params_file),
             smpl_model_path=os.path.expanduser(config.smpl_model_path),
             smpl_model_type=config.smpl_model_type,
@@ -71,7 +65,7 @@ class DefaultContactOptBackend:
         )
 
         # Run optimization
-        optimizer = ContactOptimizer(legacy_cfg)
+        optimizer = ContactOptimizer(impl_cfg)
         out_params, obj_poses = optimizer.optimize()
         optimizer.save_results(out_params, obj_poses)
 

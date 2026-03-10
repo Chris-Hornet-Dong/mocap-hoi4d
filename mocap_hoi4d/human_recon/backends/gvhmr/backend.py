@@ -1,6 +1,9 @@
 """GVHMR backend for human reconstruction.
 
 Alternative to sam3d_mhr that uses GVHMR for direct video-to-SMPL estimation.
+
+Note: GVHMR requires a separate conda environment. This backend runs
+``run_gvhmr.py`` (co-located in this directory) via ``conda run``.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ class GvhmrBackend:
     """Human reconstruction using GVHMR (Global-View Human Motion Recovery).
 
     Note: GVHMR requires a separate conda environment. This backend wraps
-    the legacy ``run_gvhmr.py`` tool.
+    ``run_gvhmr.py`` located in the same package directory.
     """
 
     def run(self, config: HumanReconConfig) -> HumanReconOutput:
@@ -46,10 +49,7 @@ class GvhmrBackend:
     @staticmethod
     def _run_gvhmr(video_path: str, output_dir: str, conda_env: str = "~/work/envs/gvhmr") -> None:
         """Run GVHMR in its own conda environment."""
-        script = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools",
-            "run_gvhmr.py"
-        )
+        script = os.path.join(os.path.dirname(__file__), "run_gvhmr.py")
         script = os.path.normpath(script)
 
         cmd = [

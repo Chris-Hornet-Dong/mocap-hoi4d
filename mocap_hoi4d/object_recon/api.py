@@ -27,6 +27,8 @@ from ..core.registry import get_impl
 class Sam3dObjParams:
     """Parameters specific to the ``sam3d`` object reconstruction backend."""
 
+    sam3d_objects_dir: str = "~/work/sam/sam-3d-objects"
+    config_path: str = "~/work/hf-assets/sam-3d-objects/checkpoints/pipeline.yaml"
     frame_index: int = 0
     object_id: int = 0
 

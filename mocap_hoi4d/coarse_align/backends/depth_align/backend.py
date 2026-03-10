@@ -5,9 +5,9 @@ Sub-steps
 1. Align SMPL translation to monocular depth maps + temporal smoothing  (human)
 2. Track 6-DoF object pose via FoundationPose  (object)
 
-Wraps legacy tools:
-- ``_legacy.tools.align_smpl_to_depths_and_video``
-- ``_legacy.tools.foundationpose.run_video_pose.sh``
+The SMPL alignment script (``align_smpl.py``) is called directly as a
+subprocess since it's a standalone script. FoundationPose runs inside a
+Docker container via ``foundationpose/run_video_pose.sh``.
 """
 
 from __future__ import annotations
@@ -86,15 +86,12 @@ class DepthAlignBackend:
 
     @staticmethod
     def _run_human_alignment(config: CoarseAlignConfig, params) -> None:
-        """Run the legacy SMPL-to-depth alignment script."""
-        script = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools",
-            "align_smpl_to_depths_and_video.py"
-        )
+        """Run the SMPL-to-depth alignment script (co-located in this directory)."""
+        script = os.path.join(os.path.dirname(__file__), "align_smpl.py")
         script = os.path.normpath(script)
 
         if not os.path.exists(script):
-            raise FileNotFoundError(f"Legacy tool not found: {script}")
+            raise FileNotFoundError(f"Alignment script not found: {script}")
 
         cmd = [
             "python", script,
@@ -148,10 +145,9 @@ class DepthAlignBackend:
         smooth_poses: bool = True,
         auto_scale_search: bool = False,
     ) -> None:
-        """Run FoundationPose v2 Docker pipeline."""
+        """Run FoundationPose Docker pipeline (script co-located in this directory)."""
         script = os.path.join(
-            os.path.dirname(__file__), "..", "..", "..", "_legacy", "tools",
-            "foundationpose", "run_video_pose.sh"
+            os.path.dirname(__file__), "foundationpose", "run_video_pose.sh"
         )
         script = os.path.normpath(script)
 
