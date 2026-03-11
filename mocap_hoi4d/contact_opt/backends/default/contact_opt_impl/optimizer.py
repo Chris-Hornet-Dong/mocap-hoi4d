@@ -293,18 +293,23 @@ class ContactOptimizer(DebugRenderMixin):
         if cfg.hand_keypoints_file and Path(cfg.hand_keypoints_file).exists():
             kp_data = np.load(cfg.hand_keypoints_file)
             kp_frame_indices = kp_data["frame_indices"]
-            left_kps = kp_data["left_keypoints"]    # (N, 21, 3) - x, y, conf
-            right_kps = kp_data["right_keypoints"]
             left_det = kp_data["left_detected"]
             right_det = kp_data["right_detected"]
-            self._mp_to_smplx_left = kp_data["mp_to_smplx_left"]   # (21,)
-            self._mp_to_smplx_right = kp_data["mp_to_smplx_right"]
+
+            # 2D keypoints are optional — only present when produced by
+            # MediaPipe-based extraction; HaMeR-only files won't have them.
+            has_2d_kp = "left_keypoints" in kp_data
+            if has_2d_kp:
+                left_kps = kp_data["left_keypoints"]    # (N, 21, 3) - x, y, conf
+                right_kps = kp_data["right_keypoints"]
+                self._mp_to_smplx_left = kp_data["mp_to_smplx_left"]   # (21,)
+                self._mp_to_smplx_right = kp_data["mp_to_smplx_right"]
+                self._hand_kp_left = {}
+                self._hand_kp_right = {}
 
             # Check if MANO parameters are available (HaMeR output)
             has_mano = "left_mano_hand_pose" in kp_data
 
-            self._hand_kp_left = {}
-            self._hand_kp_right = {}
             if has_mano:
                 self._mano_hand_pose_left = {}
                 self._mano_hand_pose_right = {}
@@ -313,9 +318,10 @@ class ContactOptimizer(DebugRenderMixin):
             for i, fidx in enumerate(kp_frame_indices):
                 fidx = int(fidx)
                 if left_det[i]:
-                    self._hand_kp_left[fidx] = torch.as_tensor(
-                        left_kps[i, :, :2], device=self.device, dtype=torch.float32,
-                    )  # (21, 2)
+                    if has_2d_kp:
+                        self._hand_kp_left[fidx] = torch.as_tensor(
+                            left_kps[i, :, :2], device=self.device, dtype=torch.float32,
+                        )  # (21, 2)
                     if has_mano:
                         self._mano_hand_pose_left[fidx] = torch.as_tensor(
                             kp_data["left_mano_hand_pose"][i],
@@ -329,9 +335,10 @@ class ContactOptimizer(DebugRenderMixin):
                             device=self.device, dtype=torch.float32,
                         )  # (3,) axis-angle
                 if right_det[i]:
-                    self._hand_kp_right[fidx] = torch.as_tensor(
-                        right_kps[i, :, :2], device=self.device, dtype=torch.float32,
-                    )  # (21, 2)
+                    if has_2d_kp:
+                        self._hand_kp_right[fidx] = torch.as_tensor(
+                            right_kps[i, :, :2], device=self.device, dtype=torch.float32,
+                        )  # (21, 2)
                     if has_mano:
                         self._mano_hand_pose_right[fidx] = torch.as_tensor(
                             kp_data["right_mano_hand_pose"][i],
@@ -341,8 +348,11 @@ class ContactOptimizer(DebugRenderMixin):
                             kp_data["right_mano_global_orient"][i],
                             device=self.device, dtype=torch.float32,
                         )  # (3,) axis-angle
-            print(f"Loaded hand keypoints: left={len(self._hand_kp_left)} frames, "
-                  f"right={len(self._hand_kp_right)} frames")
+            if has_2d_kp:
+                print(f"Loaded hand keypoints: left={len(self._hand_kp_left)} frames, "
+                      f"right={len(self._hand_kp_right)} frames")
+            else:
+                print("Hand 2D keypoints not found in npz, skipping 2D keypoint loss.")
             if has_mano:
                 print(f"Loaded MANO hand pose priors: "
                       f"left={len(self._mano_hand_pose_left)} frames, "
