@@ -19,6 +19,17 @@ from ..core.registry import get_impl
 
 
 # ---------------------------------------------------------------------------
+# Standard output file names (backend-agnostic)
+# ---------------------------------------------------------------------------
+# Every backend MUST copy / symlink its key results to these paths under
+# ``config.output_dir`` so that downstream stages can locate them without
+# knowing which backend was used.
+
+EXPORTED_SMPL_FILE = "exported_smplx.npz"   # Physically-plausible SMPL params
+EXPORTED_OBJECT_POSES_DIR = "object_poses"  # Per-frame 4x4 object poses from sim
+
+
+# ---------------------------------------------------------------------------
 # Backend-specific parameter groups
 # ---------------------------------------------------------------------------
 
@@ -106,6 +117,7 @@ class PhysicalSimOutput:
 
     smpl_params: SmplParams
     smpl_params_file: str      # Exported physically-plausible .npz
+    object_pose_dir: Optional[str] = None  # Exported per-frame object poses dir
     video_path: Optional[str] = None  # Test rollout video
     checkpoint_dir: Optional[str] = None
 

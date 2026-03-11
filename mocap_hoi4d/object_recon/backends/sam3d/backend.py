@@ -22,9 +22,9 @@ import numpy as np
 import torch
 
 from mocap_hoi4d.core.registry import register
-from mocap_hoi4d.core.stage_state import has_file, clear_outputs
+from mocap_hoi4d.core.stage_state import has_file, clear_outputs, publish_file
 from mocap_hoi4d.core.mesh_utils import center_mesh, scale_mesh
-from mocap_hoi4d.object_recon.api import ObjectReconConfig, ObjectReconOutput
+from mocap_hoi4d.object_recon.api import ObjectReconConfig, ObjectReconOutput, CANONICAL_MESH_FILE
 
 
 @register("object_recon", "sam3d")
@@ -36,6 +36,9 @@ class Sam3dBackend:
         params = config.sam3d
 
         sam3d_dir = os.path.join(config.output_dir, "sam3d_objects")
+
+        # Standard (backend-agnostic) output path
+        std_mesh = os.path.join(config.output_dir, CANONICAL_MESH_FILE)
 
         # Determine expected output path
         scaled_mesh_path = os.path.join(config.output_dir, "scaled_mesh.ply")
@@ -51,7 +54,8 @@ class Sam3dBackend:
                     f"[object_recon/sam3d] output already exists: '{expected_output}', skipping. "
                     "Set overwrite=true to re-run."
                 )
-                return ObjectReconOutput(canonical_mesh_path=expected_output)
+                publish_file(expected_output, std_mesh)
+                return ObjectReconOutput(canonical_mesh_path=std_mesh)
 
             if config.overwrite:
                 clear_outputs(sam3d_dir, scaled_mesh_path)
@@ -86,7 +90,9 @@ class Sam3dBackend:
             offset_npy = os.path.join(sam3d_dir, f"object-offset-{basename}.npy")
             center_mesh(raw_ply, canon_mesh, offset_npy)
 
-        return ObjectReconOutput(canonical_mesh_path=canon_mesh)
+        # Publish to standard (backend-agnostic) path
+        publish_file(canon_mesh, std_mesh)
+        return ObjectReconOutput(canonical_mesh_path=std_mesh)
 
     # ------------------------------------------------------------------
     # Internal steps

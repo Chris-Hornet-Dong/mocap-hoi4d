@@ -60,7 +60,7 @@ def parse_args() -> argparse.Namespace:
     # -- Alignment optimisation --
     ap.add_argument("--align-iters", type=int, default=200, help="Gradient steps per frame for translation alignment")
     ap.add_argument("--align-lr", type=float, default=0.005, help="Learning rate for translation optimisation")
-    ap.add_argument("--temporal-init", action="store_true", help="Use previous-frame translation as init for next")
+    ap.add_argument("--smooth-transl-init", action="store_true", help="Use previous-frame translation as init for next")
     ap.add_argument("--optimize-all-params", action="store_true",
                     help="Optimise all SMPL params (global_orient, body_pose, transl) in stage 1, not only translation")
     ap.add_argument("--pose-lr-factor", type=float, default=0.1,
@@ -76,8 +76,8 @@ def parse_args() -> argparse.Namespace:
                          "GT is the 2D projection of initial SMPL joints.")
 
     # -- Temporal smoothing --
-    ap.add_argument("--temporal-smooth-weight", type=float, default=0.0,
-                    help="Temporal smoothing loss weight during optimisation (>0 enables)")
+    ap.add_argument("--smooth-transl-weight", type=float, default=0.0,
+                    help="Temporal smoothing loss weight for translation during optimisation (>0 enables)")
     ap.add_argument("--smooth-global-orient", action="store_true")
     ap.add_argument("--global-orient-smooth-alpha", type=float, default=0.8)
     ap.add_argument("--smooth-pose", action="store_true")
@@ -375,7 +375,12 @@ class _PreviewCallback:
                 if 0 <= u < w and 0 <= v < h:
                     cv2.circle(refer_points, (u, v), 1, (0, 0, 255), -1, lineType=cv2.LINE_AA)
 
-        out_img = np.concatenate([frame_bgr, overlay, refer_points], axis=1)
+        side_view = _render_side_view(
+            verts_render, self.faces, self.edges, h, w,
+            mode=self.args.preview_renderer,
+        )
+
+        out_img = np.concatenate([frame_bgr, overlay, refer_points, side_view], axis=1)
         cv2.imwrite(str(self.preview_dir / f"frame_{seq_i:06d}.png"), out_img)
 
 
@@ -557,8 +562,8 @@ def _align_to_depth(
     device: str,
     iters: int = 200,
     lr: float = 0.005,
-    temporal_init: bool = False,
-    temporal_smooth_weight: float = 0.0,
+    smooth_transl_init: bool = False,
+    smooth_transl_weight: float = 0.0,
     reproj_weight: float = 0.0,
     reproj_sigma: float = 3.0,
     optimize_all_params: bool = False,
@@ -657,9 +662,9 @@ def _align_to_depth(
                 init_vals["betas"] = kw_frozen["betas"].clone().detach()
                 param_groups.append({"params": [betas_var], "lr": lr * pose_lr_factor})
 
-            # Translation: use temporal init if requested.
+            # Translation: use smooth_transl_init if requested.
             init_transl = out_params["transl"][seq_i].copy()
-            if temporal_init and prev_transl is not None:
+            if smooth_transl_init and prev_transl is not None:
                 init_transl = prev_transl.detach().cpu().numpy()
             transl_var = torch.as_tensor(
                 init_transl, device=device, dtype=torch.float32
@@ -714,9 +719,9 @@ def _align_to_depth(
                         loss_logs.update({"betas_reg": loss_reg.item()})
 
                 # Temporal smoothness on translation.
-                if temporal_smooth_weight > 0 and prev_transl is not None:
+                if smooth_transl_weight > 0 and prev_transl is not None:
                     loss_smooth = torch.sum((transl_var.squeeze(0) - prev_transl) ** 2)
-                    loss = loss + temporal_smooth_weight * loss_smooth
+                    loss = loss + smooth_transl_weight * loss_smooth
                     loss_logs.update({"smooth": loss_smooth.item()})
 
                 optimizer.zero_grad()
@@ -756,7 +761,7 @@ def _align_to_depth(
         else:
             # ----- Translation-only optimisation path (original) -----
             init_transl = out_params["transl"][seq_i].copy()
-            if temporal_init and prev_transl is not None:
+            if smooth_transl_init and prev_transl is not None:
                 init_transl = prev_transl.detach().cpu().numpy()
 
             delta = torch.zeros(3, device=device, requires_grad=True)
@@ -792,9 +797,9 @@ def _align_to_depth(
                     )
                     loss = loss + reproj_weight * loss_reproj
 
-                if temporal_smooth_weight > 0 and prev_transl is not None:
+                if smooth_transl_weight > 0 and prev_transl is not None:
                     loss_smooth = torch.sum((base_transl + delta - prev_transl) ** 2)
-                    loss = loss + temporal_smooth_weight * loss_smooth
+                    loss = loss + smooth_transl_weight * loss_smooth
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -973,6 +978,54 @@ def _render_frame_preview(frame_bgr, vertices, faces, edges, K, focal, mode):
         return _draw_wireframe_overlay(frame_bgr, vertices, edges, K)
 
 
+def _render_side_view(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    edges: np.ndarray,
+    height: int,
+    width: int,
+    mode: str = "sam3d",
+) -> np.ndarray:
+    """Render a side-view (90° rotation around Y axis) of the mesh.
+
+    The vertices are expected in camera/render coords (y-down, z-forward).
+    We rotate them 90° around the Y axis so we look from the side, then
+    re-centre and scale into a virtual camera frustum that fits the
+    given ``(height, width)`` canvas.
+
+    Returns a BGR image of shape ``(height, width, 3)``.
+    """
+    # Rotate 90° around Y: (x, y, z) -> (z, y, -x)
+    rv = vertices.copy()
+    x_old = rv[:, 0].copy()
+    rv[:, 0] = rv[:, 2]
+    rv[:, 2] = -x_old
+
+    # Centre the mesh in xy and push it to a comfortable depth.
+    bbox_min = rv.min(axis=0)
+    bbox_max = rv.max(axis=0)
+    centre = (bbox_min + bbox_max) / 2.0
+    span = (bbox_max - bbox_min).max()
+
+    # We want the mesh centred on the image and fitting nicely.
+    focal = float(max(height, width)) * 1.2
+    rv[:, 0] -= centre[0]
+    rv[:, 1] -= centre[1]
+    # Set depth so the mesh fills ~80% of the canvas.
+    desired_depth = span * focal / (0.8 * min(height, width))
+    rv[:, 2] = rv[:, 2] - centre[2] + desired_depth
+
+    K_side = np.array(
+        [[focal, 0.0, width * 0.5],
+         [0.0, focal, height * 0.5],
+         [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+
+    canvas = np.full((height, width, 3), 255, dtype=np.uint8)  # white background
+    return _render_frame_preview(canvas, rv, faces, edges, K_side, focal, mode)
+
+
 def _render_preview(
     args: argparse.Namespace,
     smpl_model,
@@ -1027,7 +1080,11 @@ def _render_preview(
         overlay = _render_frame_preview(
             frame_bgr, verts_render, faces, edges, K, focal, args.preview_renderer,
         )
-        out_img = np.concatenate([frame_bgr, overlay], axis=1)
+        side_view = _render_side_view(
+            verts_render, faces, edges, h, w,
+            mode=args.preview_renderer,
+        )
+        out_img = np.concatenate([frame_bgr, overlay, side_view], axis=1)
         cv2.imwrite(str(preview_dir / f"frame_{seq_i:06d}.png"), out_img)
         rendered += 1
 
@@ -1107,8 +1164,8 @@ def main() -> None:
         device=device,
         iters=args.align_iters,
         lr=args.align_lr,
-        temporal_init=args.temporal_init,
-        temporal_smooth_weight=args.temporal_smooth_weight,
+        smooth_transl_init=args.smooth_transl_init,
+        smooth_transl_weight=args.smooth_transl_weight,
         reproj_weight=args.reproj_weight,
         reproj_sigma=args.reproj_sigma,
         optimize_all_params=args.optimize_all_params,

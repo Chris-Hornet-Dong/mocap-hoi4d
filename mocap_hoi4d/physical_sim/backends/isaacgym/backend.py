@@ -18,10 +18,13 @@ import subprocess
 import warnings
 
 from mocap_hoi4d.core.registry import register
-from mocap_hoi4d.core.stage_state import has_file, clear_outputs
+from mocap_hoi4d.core.stage_state import has_file, clear_outputs, publish_dir
 from mocap_hoi4d.core.types import CoordSys
 from mocap_hoi4d.core.io import load_smpl_params
-from mocap_hoi4d.physical_sim.api import PhysicalSimConfig, PhysicalSimOutput, IsaacGymParams
+from mocap_hoi4d.physical_sim.api import (
+    PhysicalSimConfig, PhysicalSimOutput, IsaacGymParams,
+    EXPORTED_SMPL_FILE, EXPORTED_OBJECT_POSES_DIR,
+)
 
 
 @register("physical_sim", "isaacgym")
@@ -35,7 +38,8 @@ class IsaacGymBackend:
         conda_env = os.path.expanduser(params.conda_env)
         os.makedirs(config.output_dir, exist_ok=True)
 
-        exported_file = os.path.join(config.output_dir, "exported_smplx.npz")
+        exported_file = os.path.join(config.output_dir, EXPORTED_SMPL_FILE)
+        exported_obj_pose_dir = os.path.join(config.output_dir, EXPORTED_OBJECT_POSES_DIR)
         video_path = os.path.join(config.output_dir, "test_rollout.mp4")
         ckpt_dir = os.path.join(config.output_dir, "ckpt")
 
@@ -50,6 +54,7 @@ class IsaacGymBackend:
             return PhysicalSimOutput(
                 smpl_params=smpl_params,
                 smpl_params_file=exported_file,
+                object_pose_dir=exported_obj_pose_dir if os.path.isdir(exported_obj_pose_dir) else None,
                 video_path=video_path if os.path.exists(video_path) else None,
                 checkpoint_dir=ckpt_dir if os.path.exists(ckpt_dir) else None,
             )
@@ -64,6 +69,20 @@ class IsaacGymBackend:
 
         # Locate outputs — re-read after running
         # Load exported SMPL params if available
+        # The inner main.py exports to {output_dir}/export/; publish to standard paths.
+        inner_export_dir = os.path.join(config.output_dir, "export")
+        inner_smpl = os.path.join(inner_export_dir, "smpl_params_optimized.npz")
+        inner_obj_poses = os.path.join(inner_export_dir, "object_poses")
+
+        # Publish SMPL params from export/ to standard path
+        if os.path.exists(inner_smpl) and not os.path.exists(exported_file):
+            import shutil
+            shutil.copy2(inner_smpl, exported_file)
+
+        # Publish object poses from export/ to standard path
+        if os.path.isdir(inner_obj_poses):
+            publish_dir(inner_obj_poses, exported_obj_pose_dir)
+
         if os.path.exists(exported_file):
             smpl_params = load_smpl_params(exported_file)
         else:
@@ -76,6 +95,7 @@ class IsaacGymBackend:
         return PhysicalSimOutput(
             smpl_params=smpl_params,
             smpl_params_file=exported_file if os.path.exists(exported_file) else config.smpl_params_file,
+            object_pose_dir=exported_obj_pose_dir if os.path.isdir(exported_obj_pose_dir) else None,
             video_path=video_path if os.path.exists(video_path) else None,
             checkpoint_dir=ckpt_dir if os.path.exists(ckpt_dir) else None,
         )

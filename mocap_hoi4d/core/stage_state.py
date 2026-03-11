@@ -71,3 +71,45 @@ def clear_outputs(*paths: str) -> None:
     """Remove a list of output paths if they exist."""
     for path in paths:
         remove_path(path)
+
+
+# ---------------------------------------------------------------------------
+# Publish helpers – copy/symlink backend outputs to standard paths
+# ---------------------------------------------------------------------------
+
+def publish_file(src: str, dst: str) -> str:
+    """Copy *src* to *dst* (overwriting if exists) and return *dst*.
+
+    If *src* and *dst* resolve to the same file, this is a no-op.
+    """
+    src = os.path.realpath(_normalize(src))
+    dst_norm = _normalize(dst)
+    dst_real = os.path.realpath(dst_norm)
+
+    if src == dst_real:
+        return dst_norm  # already at the canonical location
+
+    os.makedirs(os.path.dirname(dst_norm), exist_ok=True)
+    shutil.copy2(src, dst_norm)
+    return dst_norm
+
+
+def publish_dir(src: str, dst: str) -> str:
+    """Copy directory *src* to *dst* (overwriting if exists) and return *dst*.
+
+    If *src* and *dst* resolve to the same directory, this is a no-op.
+    Only files directly in *src* are copied (no recursion into subdirs).
+    """
+    src = os.path.realpath(_normalize(src))
+    dst_norm = _normalize(dst)
+    dst_real = os.path.realpath(dst_norm)
+
+    if src == dst_real:
+        return dst_norm
+
+    os.makedirs(dst_norm, exist_ok=True)
+    for fname in os.listdir(src):
+        s = os.path.join(src, fname)
+        if os.path.isfile(s):
+            shutil.copy2(s, os.path.join(dst_norm, fname))
+    return dst_norm

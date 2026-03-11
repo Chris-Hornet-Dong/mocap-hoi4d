@@ -283,6 +283,8 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(preproc_dir, "depths"),
             human_mask_dir=preproc.human_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "human"),
             object_mask_dir=preproc.object_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "object"),
+            human_obj_id=preproc.human_masks.obj_id if preproc else stage_cfg.get("human_obj_id", None),
+            object_obj_id=preproc.object_masks.obj_id if preproc else stage_cfg.get("object_obj_id", None),
             frames_dir=preproc.frames.frames_dir if preproc else os.path.join(preproc_dir, "frames"),
             hamer_hand_file=hamer_hand_file,
             output_dir=os.path.join(output_root, "contact_opt"),
@@ -347,6 +349,10 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
 # When running stages individually (stages=[coarse_align]), the pipeline
 # has no in-memory result from the previous stages.  These helpers look for
 # well-known output files on disk so that later stages can discover them.
+#
+# Each helper first checks the **standard** (backend-agnostic) path defined
+# by the constants in the corresponding ``api`` module.  Legacy / backend-
+# specific paths are kept as fallbacks for backward compatibility.
 
 def _first_existing(*candidates: str) -> str:
     """Return the first candidate path that exists, or ``""``."""
@@ -358,32 +364,45 @@ def _first_existing(*candidates: str) -> str:
 
 def _infer_smpl_params_file(output_root: str) -> str:
     """Locate the SMPL params .npz produced by human_recon."""
+    from .human_recon.api import SMPL_PARAMS_FILE
     return _first_existing(
+        # Standard path (backend-agnostic)
+        os.path.join(output_root, "human_recon", SMPL_PARAMS_FILE),
+        # Legacy / backend-specific fallbacks
         os.path.join(output_root, "human_recon", "sam3d_body", "to_smpl.npz"),
         os.path.join(output_root, "human_recon", "gvhmr", "smpl_params.npz"),
-        os.path.join(output_root, "human_recon", "smpl_params.npz"),
     )
 
 
 def _infer_canonical_mesh(output_root: str) -> str:
     """Locate the canonical object mesh produced by object_recon."""
+    from .object_recon.api import CANONICAL_MESH_FILE
     return _first_existing(
+        # Standard path (backend-agnostic)
+        os.path.join(output_root, "object_recon", CANONICAL_MESH_FILE),
+        # Legacy / backend-specific fallbacks
         os.path.join(output_root, "object_recon", "scaled_mesh.ply"),
         os.path.join(output_root, "object_recon", "sam3d_objects", "object.ply"),
-        os.path.join(output_root, "object_recon", "canonical_mesh.ply"),
     )
 
 
 def _infer_aligned_smpl_file(output_root: str) -> str:
     """Locate the aligned SMPL params .npz produced by coarse_align."""
+    from .coarse_align.api import SMPL_ALIGNED_FILE
     return _first_existing(
-        os.path.join(output_root, "coarse_align", "smpl_params_aligned.npz"),
+        os.path.join(output_root, "coarse_align", SMPL_ALIGNED_FILE),
     )
 
 
 def _infer_object_pose_dir(output_root: str) -> str:
-    """Locate the FoundationPose output directory from coarse_align."""
+    """Locate the object pose directory from coarse_align."""
+    from .coarse_align.api import OBJECT_POSES_DIR
     return _first_existing(
+        # Standard path (backend-agnostic)
+        os.path.join(output_root, "coarse_align", OBJECT_POSES_DIR),
+        # Legacy FoundationPose internal paths
+        os.path.join(output_root, "coarse_align", "foundationpose_pose", "debug", "ob_in_cam_gl_smoothed"),
+        os.path.join(output_root, "coarse_align", "foundationpose_pose", "debug", "ob_in_cam_gl"),
         os.path.join(output_root, "coarse_align", "foundationpose_pose", "debug", "ob_in_cam_smoothed"),
         os.path.join(output_root, "coarse_align", "foundationpose_pose", "debug", "ob_in_cam"),
         os.path.join(output_root, "coarse_align", "foundationpose_pose"),
@@ -392,8 +411,10 @@ def _infer_object_pose_dir(output_root: str) -> str:
 
 def _infer_hamer_hand_file(output_root: str) -> str:
     """Locate HaMeR hand parameters file from human_recon."""
+    from .human_recon.api import HAMER_HAND_FILE
     return _first_existing(
-        os.path.join(output_root, "human_recon", "hamer_hand.npz"),
+        # Standard path (backend-agnostic)
+        os.path.join(output_root, "human_recon", HAMER_HAND_FILE),
         # Legacy fallback paths
         os.path.join(output_root, "human_recon", "hand_keypoints_hamer.npz"),
         os.path.join(output_root, "human_recon", "hamer_keypoints.json"),
@@ -403,15 +424,17 @@ def _infer_hamer_hand_file(output_root: str) -> str:
 
 def _infer_optimized_smpl_file(output_root: str) -> str:
     """Locate the optimized SMPL params .npz from contact_opt."""
+    from .contact_opt.api import SMPL_OPTIMIZED_FILE
     return _first_existing(
-        os.path.join(output_root, "contact_opt", "smpl_params_optimized.npz"),
+        os.path.join(output_root, "contact_opt", SMPL_OPTIMIZED_FILE),
     )
 
 
 def _infer_optimized_pose_dir(output_root: str) -> str:
     """Locate the optimized object pose dir from contact_opt."""
+    from .contact_opt.api import OBJECT_POSES_DIR as CO_OBJECT_POSES_DIR
     return _first_existing(
-        os.path.join(output_root, "contact_opt", "object_poses"),
+        os.path.join(output_root, "contact_opt", CO_OBJECT_POSES_DIR),
         os.path.join(output_root, "contact_opt", "optimized_poses"),
     )
 

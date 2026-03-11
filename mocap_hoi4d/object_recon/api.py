@@ -20,6 +20,16 @@ from ..core.registry import get_impl
 
 
 # ---------------------------------------------------------------------------
+# Standard output file names (backend-agnostic)
+# ---------------------------------------------------------------------------
+# Every backend MUST copy / symlink its key results to these paths under
+# ``config.output_dir`` so that downstream stages can locate them without
+# knowing which backend was used.
+
+CANONICAL_MESH_FILE = "canonical_mesh.ply"     # Canonical object mesh
+
+
+# ---------------------------------------------------------------------------
 # Backend-specific parameter groups
 # ---------------------------------------------------------------------------
 

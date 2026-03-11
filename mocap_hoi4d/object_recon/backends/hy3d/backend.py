@@ -34,6 +34,9 @@ class Hy3dBackend:
 
         os.makedirs(config.output_dir, exist_ok=True)
 
+        # Standard (backend-agnostic) output path
+        std_mesh = os.path.join(config.output_dir, CANONICAL_MESH_FILE)
+
         canon_mesh = config.canonical_mesh_path
         scaled_mesh = os.path.join(config.output_dir, "scaled_mesh.ply")
 
@@ -43,7 +46,8 @@ class Hy3dBackend:
                 f"[object_recon/hy3d] output already exists: '{scaled_mesh}', skipping. "
                 "Set overwrite=true to re-run."
             )
-            return ObjectReconOutput(canonical_mesh_path=scaled_mesh)
+            publish_file(scaled_mesh, std_mesh)
+            return ObjectReconOutput(canonical_mesh_path=std_mesh)
 
         if config.overwrite:
             clear_outputs(scaled_mesh)
@@ -53,4 +57,6 @@ class Hy3dBackend:
             scale_mesh(canon_mesh, scaled_mesh, config.mesh_scale)
             canon_mesh = scaled_mesh
 
-        return ObjectReconOutput(canonical_mesh_path=canon_mesh)
+        # Publish to standard (backend-agnostic) path
+        publish_file(canon_mesh, std_mesh)
+        return ObjectReconOutput(canonical_mesh_path=std_mesh)

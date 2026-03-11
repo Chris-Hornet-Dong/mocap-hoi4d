@@ -501,19 +501,20 @@ ContactOptOutput
 
 PhysicalSimOutput
   ├─ smpl_params_file: str         (最终输出)
+  ├─ object_pose_dir: str          (最终输出)
   └─ video_path: str               (可视化)
 ```
 
-**磁盘推断机制**：当单独运行某个 stage（`stages=[coarse_align]`）时，pipeline 无法从内存获取前序输出，会通过 `_infer_*()` 辅助函数在 `output_root` 下搜索已知路径：
+**磁盘推断机制**：当单独运行某个 stage（`stages=[coarse_align]`）时，pipeline 无法从内存获取前序输出，会通过 `_infer_*()` 辅助函数在 `output_root` 下搜索已知路径。每个 `_infer_*()` 函数**优先查找标准路径**（由 `api.py` 中的常量定义），然后 fallback 到旧的 backend 特定路径：
 
 ```python
-_infer_smpl_params_file(output_root)     # → human_recon/sam3d_body/to_smpl.npz
-_infer_canonical_mesh(output_root)       # → object_recon/scaled_mesh.ply
+_infer_smpl_params_file(output_root)     # → human_recon/smpl_params.npz  (标准)
+_infer_canonical_mesh(output_root)       # → object_recon/canonical_mesh.ply  (标准)
 _infer_aligned_smpl_file(output_root)    # → coarse_align/smpl_params_aligned.npz
-_infer_object_pose_dir(output_root)      # → coarse_align/foundationpose_pose/...
-_infer_hand_keypoints_file(output_root)  # → human_recon/hamer_keypoints.json
+_infer_object_pose_dir(output_root)      # → coarse_align/object_poses/  (标准)
+_infer_hamer_hand_file(output_root)      # → human_recon/hamer_hand.npz  (标准)
 _infer_optimized_smpl_file(output_root)  # → contact_opt/smpl_params_optimized.npz
-_infer_optimized_pose_dir(output_root)   # → contact_opt/object_poses
+_infer_optimized_pose_dir(output_root)   # → contact_opt/object_poses/
 ```
 
 ---
@@ -729,13 +730,13 @@ overwrite: true
 |------|--------|------|
 | `align_iters` | `200` | 优化迭代次数 |
 | `align_lr` | `0.005` | 学习率 |
-| `temporal_init` | `true` | 时序初始化 (用上一帧 translation 初始化下一帧) |
+| `smooth_transl_init` | `true` | 时序初始化 (用上一帧 translation 初始化下一帧) |
 | `optimize_all_params` | `false` | 是否优化全部参数 (⚠️ 需调参, 默认关闭) |
 | `pose_lr_factor` | `0.1` | pose 参数学习率缩放 |
 | `pose_reg_weight` | `0.01` | pose 正则化权重 |
 | `reproj_weight` | `0.0` | 重投影 loss 权重 (默认关闭) |
 | `joint2d_weight` | `0.0` | 2D 关节 loss 权重 (默认关闭) |
-| `temporal_smooth_weight` | `0.0` | 时序平滑 loss 权重 |
+| `smooth_transl_weight` | `0.0` | 时序平滑 loss 权重 (translation) |
 | `smooth_global_orient` | `true` | 后处理: 平滑 global_orient |
 | `global_orient_smooth_alpha` | `0.8` | EMA 平滑系数 |
 | `smooth_pose` | `true` | 后处理: 平滑 body_pose |
@@ -828,6 +829,7 @@ overwrite: true
 |------|------|------|
 | `smpl_params` | `SmplParams` | 物理合理运动 |
 | `smpl_params_file` | str | 导出的 `.npz` |
+| `object_pose_dir` | str? | 导出的物体位姿目录 |
 | `video_path` | str? | 测试视频 |
 | `checkpoint_dir` | str? | 训练 checkpoint |
 
@@ -835,45 +837,80 @@ overwrite: true
 
 ## 输出目录结构
 
+每个 stage 的 backend 会将关键输出 **publish** 到标准路径（backend 无关），确保切换 backend 后下游 stage 输入路径一致。
+
 ```
 outputs/{scene_name}/
-├── frames/                          # Stage 1: 提取的 RGB 帧
-│   ├── frame_000000.png
-│   └── ...
-├── masks/                           # Stage 1: 分割 masks
-│   ├── human/
-│   │   ├── 000000.png
+├── preprocessed/                    # Stage 1: 预处理
+│   ├── frames/                      #   提取的 RGB 帧
+│   │   ├── frame_000000.png
 │   │   └── ...
-│   └── object/
-│       ├── 000000.png
-│       └── ...
-├── depths/                          # Stage 1: 单目深度图
-│   ├── 000000.npy
-│   └── ...
+│   ├── masks/                       #   分割 masks
+│   │   ├── human/
+│   │   └── object/
+│   └── depths/                      #   单目深度图 (.npz)
+│
 ├── human_recon/                     # Stage 2a: 人体重建
-│   ├── sam3d_body/
-│   │   ├── to_smpl.npz             #   SMPL 参数
-│   │   └── meshes/                  #   逐帧 mesh
-│   └── hamer_keypoints.json         #   手部关键点
+│   ├── smpl_params.npz              #   ★ 标准输出: SMPL(-X) 参数
+│   ├── hamer_hand.npz               #   ★ 标准输出: HaMeR 手部参数 (可选)
+│   ├── sam3d_body/                   #   [sam3d_mhr backend 内部]
+│   │   ├── to_smpl.npz              #     原始 MHR→SMPL 参数
+│   │   └── to_smpl_meshes/          #     拟合 mesh
+│   ├── gvhmr/                       #   [gvhmr backend 内部]
+│   │   └── smpl_params_global.npz   #     GVHMR 原始输出
+│   └── hamer_preview/               #   HaMeR 可视化
+│
 ├── object_recon/                    # Stage 2b: 物体重建
-│   ├── sam3d_objects/
-│   │   └── object.ply               #   原始重建 mesh
-│   └── scaled_mesh.ply              #   处理后的 canonical mesh
+│   ├── canonical_mesh.ply           #   ★ 标准输出: canonical mesh
+│   ├── sam3d_objects/               #   [sam3d backend 内部]
+│   │   └── object.ply
+│   └── scaled_mesh.ply              #   缩放后的 mesh (if mesh_scale set)
+│
 ├── coarse_align/                    # Stage 3: 粗对齐
-│   ├── smpl_params_aligned.npz      #   对齐后 SMPL 参数
-│   └── foundationpose_pose/         #   FoundationPose 结果
-│       └── debug/
-│           ├── ob_in_cam/           #     原始位姿
-│           └── ob_in_cam_smoothed/  #     平滑位姿
+│   ├── smpl_params_aligned.npz      #   ★ 标准输出: 对齐后 SMPL 参数
+│   ├── object_poses/                #   ★ 标准输出: per-frame 4x4 .txt
+│   │   ├── 000000.txt
+│   │   └── ...
+│   ├── foundationpose_pose/         #   [depth_align backend 内部]
+│   │   └── debug/
+│   │       ├── ob_in_cam_gl/        #     FoundationPose 原始位姿
+│   │       └── ob_in_cam_gl_smoothed/ #   平滑位姿
+│   └── preview/                     #   对齐预览
+│
 ├── contact_opt/                     # Stage 4: 接触优化
-│   ├── smpl_params_optimized.npz    #   优化后 SMPL
-│   ├── object_poses/                #   优化后物体位姿
-│   └── preview_frames/              #   预览渲染帧
+│   ├── smpl_params_optimized.npz    #   ★ 标准输出: 优化后 SMPL
+│   ├── object_poses/                #   ★ 标准输出: 优化后 per-frame 4x4
+│   └── preview/                     #   优化预览
+│
 └── physical_sim/                    # Stage 5: 物理仿真
-    ├── exported_smplx.npz           #   物理合理 SMPL-X
-    ├── checkpoint/                  #   训练权重
-    └── videos/                      #   测试视频
+    ├── exported_smplx.npz           #   ★ 标准输出: 物理合理 SMPL-X
+    ├── object_poses/                #   ★ 标准输出: 仿真导出 per-frame 4x4
+    ├── export/                      #   [isaacgym backend 内部] 原始导出
+    │   ├── smpl_params_optimized.npz
+    │   └── object_poses/
+    ├── ckpt/                        #   训练 checkpoint
+    └── test_rollout.mp4             #   测试视频
 ```
+
+> **★ 标准输出** = 由 `api.py` 中的常量定义，所有 backend 在完成后自动将结果 publish (copy) 到此路径。
+> 下游 stage 和 `_infer_*()` 辅助函数优先查找标准路径。
+
+### 标准路径常量速查表
+
+| Stage | 常量名 | 文件名/目录名 | 标准路径 | 说明 |
+|-------|--------|---------------|----------|------|
+| `human_recon` | `SMPL_PARAMS_FILE` | `smpl_params.npz` | `human_recon/smpl_params.npz` | SMPL(-X) 身体参数 |
+| `human_recon` | `HAMER_HAND_FILE` | `hamer_hand.npz` | `human_recon/hamer_hand.npz` | HaMeR 手部参数（可选） |
+| `object_recon` | `CANONICAL_MESH_FILE` | `canonical_mesh.ply` | `object_recon/canonical_mesh.ply` | 物体 canonical mesh |
+| `coarse_align` | `SMPL_ALIGNED_FILE` | `smpl_params_aligned.npz` | `coarse_align/smpl_params_aligned.npz` | 深度对齐后的 SMPL 参数 |
+| `coarse_align` | `OBJECT_POSES_DIR` | `object_poses` | `coarse_align/object_poses/` | 每帧 4×4 变换矩阵 (.txt) |
+| `contact_opt` | `SMPL_OPTIMIZED_FILE` | `smpl_params_optimized.npz` | `contact_opt/smpl_params_optimized.npz` | 接触优化后的 SMPL 参数 |
+| `contact_opt` | `OBJECT_POSES_DIR` | `object_poses` | `contact_opt/object_poses/` | 优化后每帧 4×4 变换矩阵 |
+| `physical_sim` | `EXPORTED_SMPL_FILE` | `exported_smplx.npz` | `physical_sim/exported_smplx.npz` | 物理仿真导出的 SMPL-X |
+| `physical_sim` | `EXPORTED_OBJECT_POSES_DIR` | `object_poses` | `physical_sim/object_poses/` | 仿真导出每帧 4×4 变换矩阵 |
+
+> **使用方式**: 常量定义在各 stage 的 `api.py` 中，例如 `from mocap_hoi4d.human_recon.api import SMPL_PARAMS_FILE`。
+> 标准路径 = `{output_root}/{stage_dir}/{常量值}`，所有路径相对于 `output_root` 目录。
 
 ---
 
@@ -881,13 +918,7 @@ outputs/{scene_name}/
 
 | 坐标系 | 轴向 | 使用场景 |
 |--------|------|---------|
-| **OPENCV** | X-right, Y-down, Z-forward | 流水线主通道（所有 `SmplParams`, `ObjectPoseSequence` 的默认坐标系）|
+| **OPENCV** | X-right, Y-down, Z-forward | 深度图 |
 | **OPENGL** | X-right, Y-up, Z-backward | pyrender 渲染, IsaacGym 仿真 |
-
-**转换规则**: `C = diag(1, -1, -1)`（C 是自逆矩阵）
-
-- 点转换: `p_gl = p_cv * [1, -1, -1]`
-- 位姿转换: `T_gl = C @ T_cv @ C`
-- 轴角转换: 翻转 Y 和 Z 分量
 
 **设计约束**: 所有模块 **必须** 使用 `core/coord.py` 中的函数进行坐标系转换，禁止手动硬编码翻转。

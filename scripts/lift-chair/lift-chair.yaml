@@ -40,11 +40,104 @@ object_recon:
 
 coarse_align:
   backend: depth_align
+  depth_align:
+    # Human alignment (from old_run.sh)
+    align_iters: 500
+    align_lr: 0.01
+    reproj_weight: 2.0
+    reproj_sigma: 3.0
+    optimize_all_params: true        # old script enables full-param optimisation
+    pose_lr_factor: 0.5
+    pose_reg_weight: 0.05
+    joint2d_weight: 0.02
+
+    # Smoothing
+    smooth_transl_init: true
+    smooth_transl_weight: 0.1
+    smooth_global_orient: true
+    global_orient_smooth_alpha: 0.8
+    smooth_pose: true
+    pose_smooth_alpha: 0.8
+
+    # Preview
+    preview_renderer: sam3d
 
 contact_opt:
   backend: default
   human_contact_mesh: assets/demo/lift-chair/contact-human-smplx.obj
   object_contact_mesh: assets/demo/lift-chair/contact-object-sam3do.ply
+  human_obj_id: 0     # must match preprocessing.sam3_moge.human_obj_id
+  object_obj_id: 0    # must match preprocessing.sam3_moge.object_obj_id
+
+  default:
+    # Iteration counts
+    num_iters: 500
+    hand_refine_iters: 0
+
+    # Optimiser toggles
+    optimize_hand_pose: true
+    freeze_global_and_lower: true
+
+    # Geometry / sampling
+    max_obj_vertices: 2000
+
+    # Main-stage loss weights
+    w_depth_human: 10.0
+    w_depth_object: 10.0
+    w_contact: 50.0
+    w_penetration: 10.0
+    w_hand_penetration: 20.0
+    w_smpl_pose_reg: 0.05
+    w_smpl_global_reg: 1.0
+    w_smpl_transl_reg: 0.1
+    w_hand_pca_prior: 3.0
+    w_obj_pose_reg_frame0: 0.5
+
+    # Temporal smoothness
+    w_temporal_smpl: 3.0
+    w_temporal_smpl_orient: 3.0
+    w_temporal_smpl_pose: 3.0
+    w_temporal_head: 10.0
+    w_temporal_hand: 1.0
+    w_temporal_obj: 1.5
+    w_temporal_obj_rot: 1.5
+    w_temporal_contact: 5.0
+
+    # MANO damping
+    mano_nonframe0_scale: 0.3
+    mano_jitter_threshold: 3.0
+    mano_jitter_scale: 0.05
+
+    # Hand pose frame-0 prior
+    w_hand_frame0_prior: 1.0
+
+    # Lock contact from frame-0
+    lock_contact_from_frame0: true
+    w_lock_contact: 100.0
+
+    # Hand keypoint loss (2D reprojection)
+    w_hand_keypoints: 0.0
+    w_refine_hand_keypoints: 0.0
+
+    # MANO hand pose / wrist priors from HaMeR
+    w_mano_hand_prior: 3.0
+    w_refine_mano_hand_prior: 8.0
+    w_mano_wrist_prior: 1.5
+    w_refine_mano_wrist_prior: 5.0
+
+    # Hand refinement stage
+    w_refine_contact: 60.0
+    w_refine_coverage: 40.0
+    w_refine_penetration: 30.0
+    w_refine_pca: 0.3
+    w_refine_non_contact_repulsion: 40.0
+    refine_pca_comps: 45
+
+    # Preview / debug
+    render_preview: true
+    debug_first_frame: true
+    debug_num_frames: 1
+    debug_iter_interval: 10
 
 physical_sim:
   backend: isaacgym

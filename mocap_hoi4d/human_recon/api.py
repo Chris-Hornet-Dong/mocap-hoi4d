@@ -19,6 +19,17 @@ from ..core.registry import get_impl
 
 
 # ---------------------------------------------------------------------------
+# Standard output file names (backend-agnostic)
+# ---------------------------------------------------------------------------
+# Every backend MUST copy / symlink its key results to these paths under
+# ``config.output_dir`` so that downstream stages can locate them without
+# knowing which backend was used.
+
+SMPL_PARAMS_FILE = "smpl_params.npz"          # SMPL(-X) body parameters
+HAMER_HAND_FILE  = "hamer_hand.npz"           # HaMeR hand parameters (optional)
+
+
+# ---------------------------------------------------------------------------
 # Backend-specific parameter groups
 # ---------------------------------------------------------------------------
 

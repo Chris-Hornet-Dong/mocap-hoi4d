@@ -73,8 +73,8 @@ coarse_align:
     # Human alignment
     align_iters: 200
     align_lr: 0.005
-    temporal_init: true
-    temporal_smooth_weight: 0.0
+    smooth_transl_init: true
+    smooth_transl_weight: 0.0
     reproj_weight: 0.0
     reproj_sigma: 3.0
     optimize_all_params: false

@@ -20,10 +20,13 @@ import cv2
 import numpy as np
 
 from mocap_hoi4d.core.registry import register
-from mocap_hoi4d.core.stage_state import has_file, clear_outputs
+from mocap_hoi4d.core.stage_state import has_file, clear_outputs, publish_file
 from mocap_hoi4d.core.types import CoordSys, SmplParams
 from mocap_hoi4d.core.io import load_smpl_params, save_smpl_params
-from mocap_hoi4d.human_recon.api import HumanReconConfig, HumanReconOutput
+from mocap_hoi4d.human_recon.api import (
+    HumanReconConfig, HumanReconOutput,
+    SMPL_PARAMS_FILE, HAMER_HAND_FILE,
+)
 
 
 @register("human_recon", "sam3d_mhr")
@@ -38,6 +41,8 @@ class Sam3dMhrBackend:
         mhr_params_file = os.path.join(sam3d_dir, "to_smpl.npz")
         mhr_meshes_dir = os.path.join(sam3d_dir, "to_smpl_meshes")
         hamer_hand_file = os.path.join(config.output_dir, "hamer_hand.npz")
+        std_smpl_file = os.path.join(config.output_dir, SMPL_PARAMS_FILE)
+        std_hamer_file = os.path.join(config.output_dir, HAMER_HAND_FILE)
 
         # ── Overwrite / skip logic ────────────────────────────────────
         if has_file(mhr_params_file) and has_file(hamer_hand_file) and not config.overwrite:
@@ -45,13 +50,15 @@ class Sam3dMhrBackend:
                 f"[human_recon/sam3d_mhr] output already exists: '{mhr_params_file}', skipping. "
                 "Set overwrite=true to re-run."
             )
+            publish_file(mhr_params_file, std_smpl_file)
+            publish_file(hamer_hand_file, std_hamer_file)
             smpl_params = load_smpl_params(mhr_params_file)
             smpl_params.coord_sys = CoordSys.OPENGL
             return HumanReconOutput(
                 smpl_params=smpl_params,
-                smpl_params_file=mhr_params_file,
+                smpl_params_file=std_smpl_file,
                 meshes_dir=mhr_meshes_dir if os.path.isdir(mhr_meshes_dir) else None,
-                hamer_hand_file=hamer_hand_file if os.path.isfile(hamer_hand_file) else None,
+                hamer_hand_file=std_hamer_file if os.path.isfile(hamer_hand_file) else None,
             )
 
         if config.overwrite:
@@ -121,11 +128,15 @@ class Sam3dMhrBackend:
         # SAM3D-Body + MHR outputs are in OPENCV convention
         smpl_params.coord_sys = CoordSys.OPENGL
 
+        # Publish to standard (backend-agnostic) paths
+        publish_file(mhr_params_file, std_smpl_file)
+        publish_file(hamer_hand_file, std_hamer_file)
+
         return HumanReconOutput(
             smpl_params=smpl_params,
-            smpl_params_file=mhr_params_file,
+            smpl_params_file=std_smpl_file,
             meshes_dir=mhr_meshes_dir,
-            hamer_hand_file=hamer_hand_file,
+            hamer_hand_file=std_hamer_file,
         )
 
     # ------------------------------------------------------------------
@@ -266,7 +277,6 @@ class Sam3dMhrBackend:
                     if "right_hand_pose" not in batched:
                         batched["right_hand_pose"] = torch.zeros((cur_bs, 45), device=device)
 
-                # batched = {k: torch.zeros_like(v) for k, v in batched.items()}
                 with torch.no_grad():
                     out = smpl_model.to(device)(**batched)
                     batch_verts = out.vertices.detach().cpu().numpy()
@@ -341,14 +351,11 @@ class Sam3dMhrBackend:
         ).to(device)
         faces = np.asarray(smpl_model.faces, dtype=np.int32)
 
-        # Try to import sam-3d-body Renderer (used in legacy viz),
-        # fall back to core/viz pyrender overlay.
-        RendererClass = None
-        try:
-            from sam_3d_body.visualization.renderer import Renderer
-            RendererClass = Renderer
-        except ImportError:
-            pass
+        # Ensure headless pyrender works (EGL backend)
+        os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
+
+        from mocap_hoi4d.core.types import CameraIntrinsics
+        from mocap_hoi4d.core.viz import render_mesh_overlay
 
         preview_paths: list[Path] = []
         num_params = len(frame_indices)
@@ -390,7 +397,6 @@ class Sam3dMhrBackend:
                 ], dtype=np.float64)
             else:
                 continue
-            focal = float(0.5 * (K[0, 0] + K[1, 1]))
 
             # SMPL forward pass
             feed: dict[str, torch.Tensor] = {}
@@ -417,42 +423,20 @@ class Sam3dMhrBackend:
                 if "right_hand_pose" not in feed:
                     feed["right_hand_pose"] = torch.zeros((1, 45), device=device)
 
-            # feed = {k: torch.zeros_like(v) for k, v in feed.items()}
             with torch.no_grad():
                 verts = smpl_model(**feed).vertices[0].cpu().numpy()
 
-            # MHR2SMPL fits in the same coord-sys as the SAM3D target
-            # vertices, which are already in OPENCV (Y-down, Z-forward).
-            # No coordinate flip needed.
-
-            # Render overlay
-            if RendererClass is not None:
-                # Use sam-3d-body Renderer (expects BGR input)
-                renderer = RendererClass(
-                    focal_length=focal, faces=faces,
-                )
-                rendered = renderer(
-                    verts.astype(np.float32),
-                    np.zeros(3, dtype=np.float32),
-                    frame_bgr.copy(),
-                    mesh_base_color=(0.65, 0.74, 0.86),
-                    scene_bg_color=(1, 1, 1),
-                )
-                overlay = np.clip(rendered * 255.0, 0, 255).astype(np.uint8)
-            else:
-                # Fallback: pyrender overlay via core/viz
-                from mocap_hoi4d.core.types import CameraIntrinsics
-                from mocap_hoi4d.core.viz import render_mesh_overlay
-
-                camera = CameraIntrinsics.from_matrix(K, width=w, height=h)
-                mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                overlay_rgb = render_mesh_overlay(
-                    mesh, frame_rgb, camera,
-                    mesh_coord_sys=CoordSys.OPENGL,
-                    mesh_color=(0.65, 0.74, 0.86, 0.8),
-                )
-                overlay = cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR)
+            # MHR2SMPL fits in OPENGL coordinate system (Y-up, Z-toward-camera)
+            # — same as the SAM3D-Body target meshes.
+            camera = CameraIntrinsics.from_matrix(K, width=w, height=h)
+            mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            overlay_rgb = render_mesh_overlay(
+                mesh, frame_rgb, camera,
+                mesh_coord_sys=CoordSys.OPENGL,
+                mesh_color=(0.65, 0.74, 0.86, 0.8),
+            )
+            overlay = cv2.cvtColor(overlay_rgb, cv2.COLOR_RGB2BGR)
 
             out_path = output_p / f"frame_{fidx:06d}.jpg"
             cv2.imwrite(str(out_path), overlay)

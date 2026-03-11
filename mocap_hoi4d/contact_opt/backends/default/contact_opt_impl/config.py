@@ -16,6 +16,8 @@ class ContactOptConfig:
     depth_dir: str = ""
     human_mask_dir: str = ""
     object_mask_dir: str = ""
+    human_obj_id: int | None = None      # which obj_id to use in human mask dir (None = all)
+    object_obj_id: int | None = None     # which obj_id to use in object mask dir (None = all)
     frames_dir: str = ""
     output_dir: str = ""
 
@@ -48,17 +50,17 @@ class ContactOptConfig:
     w_smpl_global_reg: float = 1.0      # regularize global_orient toward init
     w_smpl_transl_reg: float = 1.0      # regularize transl toward init
     w_hand_pose_reg: float = 0.001
-    w_hand_pca_prior: float = 5.0
+    w_hand_pca_prior: float = 3.0
     hand_pca_comps: int = 12
     w_obj_pose_reg: float = 0.01
     w_obj_pose_reg_frame0: float = 5.0    # stronger reg for first frame to stay close to input
-    w_temporal_smpl: float = 1.0
-    w_temporal_smpl_orient: float = 1.0   # temporal smoothness for global_orient
-    w_temporal_smpl_pose: float = 1.0     # temporal smoothness for body_pose
-    w_temporal_head: float = 5.0          # extra temporal smoothness for head/neck/spine
-    w_temporal_hand: float = 0.5          # temporal smoothness for hand_pose
-    w_temporal_obj: float = 0.5
-    w_temporal_obj_rot: float = 0.5
+    w_temporal_smpl: float = 3.0
+    w_temporal_smpl_orient: float = 3.0   # temporal smoothness for global_orient
+    w_temporal_smpl_pose: float = 3.0     # temporal smoothness for body_pose
+    w_temporal_head: float = 10.0         # extra temporal smoothness for head/neck/spine
+    w_temporal_hand: float = 1.0          # temporal smoothness for hand_pose
+    w_temporal_obj: float = 1.5
+    w_temporal_obj_rot: float = 1.5
 
     # MANO damping for non-first frames
     mano_nonframe0_scale: float = 0.3     # scale MANO weights by this for frame > 0
@@ -93,7 +95,7 @@ class ContactOptConfig:
     w_refine_contact: float = 50.0
     w_refine_coverage: float = 30.0
     w_refine_penetration: float = 30.0
-    w_refine_pca: float = 0.5
+    w_refine_pca: float = 0.3
     w_refine_wrist_reg: float = 1.0
     w_refine_non_contact_repulsion: float = 40.0
     refine_non_contact_threshold: float = 0.025
@@ -106,12 +108,12 @@ class ContactOptConfig:
     w_refine_hand_keypoints: float = 10.0
 
     # MANO hand pose prior from HaMeR (3D pose regularization)
-    w_mano_hand_prior: float = 2.0
-    w_refine_mano_hand_prior: float = 5.0
+    w_mano_hand_prior: float = 3.0
+    w_refine_mano_hand_prior: float = 8.0
     mano_init_hand_pose: bool = True
     # MANO wrist orientation prior from HaMeR (global_orient regularization)
-    w_mano_wrist_prior: float = 1.0
-    w_refine_mano_wrist_prior: float = 3.0
+    w_mano_wrist_prior: float = 1.5
+    w_refine_mano_wrist_prior: float = 5.0
 
     device: str = "cuda"
     render_preview: bool = True

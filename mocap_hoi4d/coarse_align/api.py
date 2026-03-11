@@ -24,6 +24,17 @@ from ..core.registry import get_impl
 
 
 # ---------------------------------------------------------------------------
+# Standard output file names (backend-agnostic)
+# ---------------------------------------------------------------------------
+# Every backend MUST copy / symlink its key results to these paths under
+# ``config.output_dir`` so that downstream stages can locate them without
+# knowing which backend was used.
+
+SMPL_ALIGNED_FILE  = "smpl_params_aligned.npz"   # Aligned SMPL parameters
+OBJECT_POSES_DIR   = "object_poses"               # Dir with per-frame 4x4 .txt
+
+
+# ---------------------------------------------------------------------------
 # Backend-specific parameter groups
 # ---------------------------------------------------------------------------
 
@@ -40,8 +51,8 @@ class DepthAlignParams:
     # Human alignment options
     align_iters: int = 500
     align_lr: float = 0.01
-    temporal_init: bool = True
-    temporal_smooth_weight: float = 0.1
+    smooth_transl_init: bool = True
+    smooth_transl_weight: float = 0.1
     reproj_weight: float = 2.0
     reproj_sigma: float = 3.0
     optimize_all_params: bool = False

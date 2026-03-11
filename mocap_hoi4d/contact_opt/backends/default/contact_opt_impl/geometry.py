@@ -166,7 +166,11 @@ def hand_keypoint_loss(
 
 
 def transform_object_verts(canonical_verts, pose_4x4, device):
-    """Transform canonical object vertices by a 4x4 pose, returning OpenGL coords."""
+    """Transform canonical object vertices by a 4x4 pose, returning OpenGL coords.
+
+    NOTE: pose_4x4 is already in OpenGL convention, so the result is
+    directly in OpenGL space without additional conversion.
+    """
     R = pose_4x4[:3, :3]
     t = pose_4x4[:3, 3]
 
@@ -175,5 +179,4 @@ def transform_object_verts(canonical_verts, pose_4x4, device):
     t_t = torch.as_tensor(t, device=device, dtype=torch.float32)
 
     transformed = verts_t @ R_t.T + t_t
-    transformed = cam_to_opengl(transformed)
     return transformed

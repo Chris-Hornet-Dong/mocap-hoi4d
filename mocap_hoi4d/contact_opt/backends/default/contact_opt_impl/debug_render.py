@@ -15,7 +15,6 @@ from .contact_utils import compute_vertex_normals, query_sdf
 from .geometry import (
     axis_angle_to_rotmat_torch,
     build_smpl_kwargs,
-    cam_to_opengl,
 )
 from .io_utils import _find_frame_image, load_depth_and_intrinsics
 
@@ -978,8 +977,8 @@ class DebugRenderMixin:
                         continue
                     cv2.line(canvas, tuple(p0), tuple(p1), (0, 120, 0), 1, cv2.LINE_AA)
 
-            human_verts_cam = cam_to_opengl(human_verts)
-            human_in_obj = (human_verts_cam - obj_trans) @ R_obj
+            # human_verts and obj_trans are both in OpenGL space
+            human_in_obj = (human_verts - obj_trans) @ R_obj
             sdf_vals = query_sdf(
                 human_in_obj, self._sdf_grid,
                 self._sdf_origin, self._sdf_scale,
@@ -1137,10 +1136,7 @@ class DebugRenderMixin:
             if obj_map_idx is not None:
                 obj_tm = self.obj_canonical_mesh.copy()
                 obj_tm.apply_transform(obj_poses[obj_map_idx])
-                obj_verts = np.asarray(obj_tm.vertices)
-                obj_verts[:, 1] *= -1.0
-                obj_verts[:, 2] *= -1.0
-                obj_tm.vertices = obj_verts
+                # obj_pose is already OpenGL — vertices are in OpenGL space directly
 
                 obj_mat = pyrender.MetallicRoughnessMaterial(
                     metallicFactor=0.0, alphaMode="OPAQUE",

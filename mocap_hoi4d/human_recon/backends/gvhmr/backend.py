@@ -33,6 +33,7 @@ class GvhmrBackend:
 
         gvhmr_dir = os.path.join(config.output_dir, "gvhmr")
         params_file = os.path.join(gvhmr_dir, "smpl_params_global.npz")
+        std_smpl_file = os.path.join(config.output_dir, SMPL_PARAMS_FILE)
 
         # ── Overwrite / skip logic ────────────────────────────────────
         if has_file(params_file) and not config.overwrite:
@@ -40,11 +41,13 @@ class GvhmrBackend:
                 f"[human_recon/gvhmr] output already exists: '{params_file}', skipping. "
                 "Set overwrite=true to re-run."
             )
+            publish_file(params_file, std_smpl_file)
+
             smpl_params = load_smpl_params(params_file)
             smpl_params.coord_sys = CoordSys.OPENCV
             return HumanReconOutput(
                 smpl_params=smpl_params,
-                smpl_params_file=params_file,
+                smpl_params_file=std_smpl_file,
             )
 
         if config.overwrite:
@@ -59,9 +62,12 @@ class GvhmrBackend:
         smpl_params = load_smpl_params(params_file)
         smpl_params.coord_sys = CoordSys.OPENCV
 
+        # Publish to standard (backend-agnostic) path
+        publish_file(params_file, std_smpl_file)
+
         return HumanReconOutput(
             smpl_params=smpl_params,
-            smpl_params_file=params_file,
+            smpl_params_file=std_smpl_file,
         )
 
     @staticmethod

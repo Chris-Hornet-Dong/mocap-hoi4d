@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 _FRAME_RE = re.compile(r"(frame_)?(\d+)")
+_FRAME_OBJ_RE = re.compile(r"frame_(\d+)_obj_(\d+)")
 
 
 def _parse_frame_idx(name: str) -> int | None:
@@ -16,6 +17,22 @@ def _parse_frame_idx(name: str) -> int | None:
     if m:
         return int(m.group(2))
     return None
+
+
+def _parse_frame_and_obj(name: str) -> tuple[int | None, int | None]:
+    """Parse ``frame_{idx}_obj_{obj_id}`` naming convention.
+
+    Returns ``(frame_idx, obj_id)``.  Falls back to the simpler regex
+    when the full pattern does not match (``obj_id`` will be ``None``).
+    """
+    m = _FRAME_OBJ_RE.search(name)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    # Fallback: legacy naming without obj_id
+    m2 = _FRAME_RE.search(name)
+    if m2:
+        return int(m2.group(2)), None
+    return None, None
 
 
 def _denormalize_intrinsics(norm_K: np.ndarray, h: int, w: int):
@@ -57,14 +74,32 @@ def depth_mask_to_points(depth, mask, K):
     return pts
 
 
-def scan_dir(directory, pattern, suffixes: tuple[str, ...]) -> dict[int, Path]:
-    out = {}
+def scan_dir(
+    directory,
+    pattern,
+    suffixes: tuple[str, ...],
+    obj_id: int | None = None,
+) -> dict[int, Path]:
+    """Scan *directory* and return ``{frame_idx: path}`` for matching files.
+
+    Parameters
+    ----------
+    obj_id : If given, only files whose name contains ``_obj_{obj_id:04d}``
+        are included.  When the mask directory holds multiple objects this
+        lets us select exactly the right one.  ``None`` means "accept all"
+        (backwards-compatible behaviour, and also used for depth maps).
+    """
+    out: dict[int, Path] = {}
     for p in Path(directory).glob(pattern):
         if p.suffix.lower() not in suffixes:
             continue
-        idx = _parse_frame_idx(p.stem)
-        if idx is not None:
-            out[idx] = p
+        frame_idx, file_obj_id = _parse_frame_and_obj(p.stem)
+        if frame_idx is None:
+            continue
+        # Filter by obj_id when requested
+        if obj_id is not None and file_obj_id is not None and file_obj_id != obj_id:
+            continue
+        out[frame_idx] = p
     return out
 
 

@@ -43,7 +43,6 @@ from .debug_render import DebugRenderMixin
 from .geometry import (
     axis_angle_to_rotmat_torch,
     build_smpl_kwargs,
-    cam_to_opengl,
     hand_keypoint_loss,
     rotmat_to_axis_angle,
 )
@@ -172,9 +171,17 @@ class ContactOptimizer(DebugRenderMixin):
         )
 
         # Load depth maps and masks
+        # Pass obj_id to scan_dir so that only the correct object's mask files
+        # are loaded (e.g. frame_00000_obj_0000.png vs frame_00000_obj_0001.png).
         self.depth_map = scan_dir(cfg.depth_dir, "frame_*.npz", (".npz",))
-        self.human_mask_map = scan_dir(cfg.human_mask_dir, "*", (".png", ".jpg", ".jpeg"))
-        self.object_mask_map = scan_dir(cfg.object_mask_dir, "*", (".png", ".jpg", ".jpeg"))
+        self.human_mask_map = scan_dir(
+            cfg.human_mask_dir, "*", (".png", ".jpg", ".jpeg"),
+            obj_id=cfg.human_obj_id,
+        )
+        self.object_mask_map = scan_dir(
+            cfg.object_mask_dir, "*", (".png", ".jpg", ".jpeg"),
+            obj_id=cfg.object_obj_id,
+        )
 
         self._renderer = None
 
@@ -479,15 +486,11 @@ class ContactOptimizer(DebugRenderMixin):
                 obj_poses[obj_map_idx], fmt="%.10f",
             )
 
-            # --- Posed object mesh (OpenCV → OpenGL: rotate 180° around X) ---
+            # --- Posed object mesh (obj_pose is already OpenGL) ---
             obj_mesh_dir = output_dir / "posed_object_meshes"
             obj_mesh_dir.mkdir(parents=True, exist_ok=True)
-            rot180 = _trimesh.transformations.rotation_matrix(
-                np.radians(180), [1, 0, 0],
-            )
             mesh_copy = self.obj_canonical_mesh.copy()
             mesh_copy.apply_transform(obj_poses[obj_map_idx])
-            mesh_copy.apply_transform(rot180)
             mesh_copy.export(
                 str(obj_mesh_dir / f"{frame_idx:06d}.ply"), file_type="ply",
             )
@@ -815,8 +818,8 @@ class ContactOptimizer(DebugRenderMixin):
                             np.asarray(self.obj_canonical_mesh.vertices),
                             device=cfg.device, dtype=torch.float32,
                         )
-                        _ov_cam = _ov_can @ _R_init.T + obj_trans
-                        _ov_init_gl = cam_to_opengl(_ov_cam)
+                        # obj_pose is already OpenGL — no cam_to_opengl needed
+                        _ov_init_gl = _ov_can @ _R_init.T + obj_trans
                     else:
                         _ov_init_gl = None
                     self._render_input_contactable(
@@ -848,6 +851,8 @@ class ContactOptimizer(DebugRenderMixin):
                 human_joints = smpl_out.joints[0]  # (J, 3) in OpenGL convention
 
                 # Forward object
+                # NOTE: obj_pose (R_obj, obj_trans) is already in OpenGL space,
+                # so canonical_verts @ R.T + t produces OpenGL-space verts directly.
                 obj_verts = None
                 if obj_trans is not None:
                     R_obj = axis_angle_to_rotmat_torch(obj_aa)
@@ -855,8 +860,7 @@ class ContactOptimizer(DebugRenderMixin):
                         self.obj_canonical_verts, device=cfg.device,
                         dtype=torch.float32,
                     )
-                    obj_verts_cam = obj_verts_can @ R_obj.T + obj_trans
-                    obj_verts = cam_to_opengl(obj_verts_cam)
+                    obj_verts = obj_verts_can @ R_obj.T + obj_trans
 
                 # ---- Losses ----
                 loss = torch.tensor(0.0, device=cfg.device)
@@ -928,8 +932,9 @@ class ContactOptimizer(DebugRenderMixin):
                 # 3b. Hand-specific penetration loss (SDF-based, main stage)
                 if (obj_verts is not None and cfg.w_hand_penetration > 0
                         and self._left_hand_vert_idx is not None):
-                    human_verts_cam_hp = cam_to_opengl(human_verts)
-                    hand_in_obj = (human_verts_cam_hp - obj_trans) @ R_obj
+                    # human_verts and obj_trans are both in OpenGL space;
+                    # transform human verts to canonical object space directly.
+                    hand_in_obj = (human_verts - obj_trans) @ R_obj
                     l_hpen_main = torch.tensor(0.0, device=cfg.device)
                     l_hpen_main = l_hpen_main + sdf_penetration_loss(
                         hand_in_obj[self._left_hand_vert_idx], self._sdf_grid,
@@ -1173,18 +1178,18 @@ class ContactOptimizer(DebugRenderMixin):
                 #     Skipped for non-first frames when lock_contact_from_frame0 is on.
                 if (cfg.w_temporal_contact > 0 and obj_trans is not None
                         and not _skip_contact):
-                    human_verts_cam_tc = cam_to_opengl(human_verts)
+                    # human_verts and obj_trans are both in OpenGL space
                     if (prev_contact_left_can is not None
                             and self.human_contact_idx_left.shape[0] > 0):
-                        left_con_cam = human_verts_cam_tc[self.human_contact_idx_left]
-                        left_con_can = (left_con_cam - obj_trans) @ R_obj  # to canonical
+                        left_con_gl = human_verts[self.human_contact_idx_left]
+                        left_con_can = (left_con_gl - obj_trans) @ R_obj  # to canonical
                         l_con_tmp_l = (left_con_can - prev_contact_left_can).pow(2).sum(dim=-1).mean()
                         loss = loss + cfg.w_temporal_contact * l_con_tmp_l
                         loss_log["cTmpL"] = l_con_tmp_l.item()
                     if (prev_contact_right_can is not None
                             and self.human_contact_idx_right.shape[0] > 0):
-                        right_con_cam = human_verts_cam_tc[self.human_contact_idx_right]
-                        right_con_can = (right_con_cam - obj_trans) @ R_obj
+                        right_con_gl = human_verts[self.human_contact_idx_right]
+                        right_con_can = (right_con_gl - obj_trans) @ R_obj
                         l_con_tmp_r = (right_con_can - prev_contact_right_can).pow(2).sum(dim=-1).mean()
                         loss = loss + cfg.w_temporal_contact * l_con_tmp_r
                         loss_log["cTmpR"] = l_con_tmp_r.item()
@@ -1315,9 +1320,10 @@ class ContactOptimizer(DebugRenderMixin):
                         self.obj_canonical_verts, device=cfg.device,
                         dtype=torch.float32,
                     )
-                    obj_verts_fix = cam_to_opengl(obj_verts_can @ R_obj_fix.T + obj_trans_fix)
-                    # Pre-compute camera-space obj_trans for SDF inverse transform
-                    obj_trans_fix_cam = obj_trans_fix  # already in camera space
+                    # obj_pose is already OpenGL — no cam_to_opengl needed
+                    obj_verts_fix = obj_verts_can @ R_obj_fix.T + obj_trans_fix
+                    # obj_trans_fix is already in OpenGL space
+                    obj_trans_fix_gl = obj_trans_fix
 
                 for r_it in trange(cfg.hand_refine_iters,
                                    desc=f"  Refine {seq_i}/{self.num_frames}",
@@ -1353,30 +1359,30 @@ class ContactOptimizer(DebugRenderMixin):
                     o_right = obj_verts_fix[self.object_contact_idx_right]
                     o_left = obj_verts_fix[self.object_contact_idx_left]
 
-                    hand_verts_cam_con = cam_to_opengl(human_verts_r)
+                    hand_verts_gl_con = human_verts_r
                     l_con = torch.tensor(0.0, device=cfg.device)
 
                     if cfg.lock_contact_from_frame0 and seq_i > 0:
                         # Use locked contact positions from frame 0
                         if (frame0_contact_left_can is not None
                                 and self.human_contact_idx_left.shape[0] > 0):
-                            lc_can = (hand_verts_cam_con[self.human_contact_idx_left] - obj_trans_fix_cam) @ R_obj_fix
+                            lc_can = (hand_verts_gl_con[self.human_contact_idx_left] - obj_trans_fix_gl) @ R_obj_fix
                             l_con = l_con + (lc_can - frame0_contact_left_can).pow(2).sum(dim=-1).mean()
                         if (frame0_contact_right_can is not None
                                 and self.human_contact_idx_right.shape[0] > 0):
-                            rc_can = (hand_verts_cam_con[self.human_contact_idx_right] - obj_trans_fix_cam) @ R_obj_fix
+                            rc_can = (hand_verts_gl_con[self.human_contact_idx_right] - obj_trans_fix_gl) @ R_obj_fix
                             l_con = l_con + (rc_can - frame0_contact_right_can).pow(2).sum(dim=-1).mean()
                     else:
                         # Left-hand contact verts → canonical object space → SDF
                         if self.human_contact_idx_left.shape[0] > 0:
-                            left_con_can = (hand_verts_cam_con[self.human_contact_idx_left] - obj_trans_fix_cam) @ R_obj_fix
+                            left_con_can = (hand_verts_gl_con[self.human_contact_idx_left] - obj_trans_fix_gl) @ R_obj_fix
                             l_con = l_con + sdf_contact_loss(
                                 left_con_can, self._sdf_grid,
                                 self._sdf_origin, self._sdf_scale,
                             )
                         # Right-hand contact verts → canonical object space → SDF
                         if self.human_contact_idx_right.shape[0] > 0:
-                            right_con_can = (hand_verts_cam_con[self.human_contact_idx_right] - obj_trans_fix_cam) @ R_obj_fix
+                            right_con_can = (hand_verts_gl_con[self.human_contact_idx_right] - obj_trans_fix_gl) @ R_obj_fix
                             l_con = l_con + sdf_contact_loss(
                                 right_con_can, self._sdf_grid,
                                 self._sdf_origin, self._sdf_scale,
@@ -1403,9 +1409,9 @@ class ContactOptimizer(DebugRenderMixin):
 
                     # R3. Hand penetration loss (SDF-based) — prevent hands going inside object
                     l_hpen = torch.tensor(0.0, device=cfg.device)
-                    # Reuse hand_verts_cam_con from R1 (OpenGL world → camera space)
-                    left_hand_can = (hand_verts_cam_con[self._left_hand_vert_idx] - obj_trans_fix_cam) @ R_obj_fix
-                    right_hand_can = (hand_verts_cam_con[self._right_hand_vert_idx] - obj_trans_fix_cam) @ R_obj_fix
+                    # human_verts_r and obj_trans_fix are both in OpenGL space
+                    left_hand_can = (human_verts_r[self._left_hand_vert_idx] - obj_trans_fix_gl) @ R_obj_fix
+                    right_hand_can = (human_verts_r[self._right_hand_vert_idx] - obj_trans_fix_gl) @ R_obj_fix
                     l_hpen = l_hpen + sdf_penetration_loss(
                         left_hand_can, self._sdf_grid,
                         self._sdf_origin, self._sdf_scale,
@@ -1645,9 +1651,10 @@ class ContactOptimizer(DebugRenderMixin):
                         self.obj_canonical_verts, device=cfg.device,
                         dtype=torch.float32,
                     )
-                    obj_verts_cam_tmp = obj_verts_can_tmp @ R_obj_end.T + obj_trans
-                    obj_verts_gl = cam_to_opengl(obj_verts_cam_tmp)
-                    hv_cam_tmp = cam_to_opengl(hv_gl)
+                    # obj_pose is already OpenGL — no cam_to_opengl needed
+                    obj_verts_gl = obj_verts_can_tmp @ R_obj_end.T + obj_trans
+                    # human verts and obj_trans are both in OpenGL space
+                    hv_gl_for_can = hv_gl  # already OpenGL
 
                     # Distance threshold for determining actual contact.
                     _lock_dist_thresh = cfg.lock_contact_threshold
@@ -1694,14 +1701,14 @@ class ContactOptimizer(DebugRenderMixin):
                         # Otherwise, store all contactable verts for compat.
                         if cfg.lock_contact_from_frame0:
                             if in_contact_mask.any():
-                                lc_cam = hv_cam_tmp[self.human_contact_idx_left[in_contact_mask]]
+                                lc_gl = hv_gl_for_can[self.human_contact_idx_left[in_contact_mask]]
                                 prev_contact_left_can = (
-                                    (lc_cam - obj_trans) @ R_obj_end
+                                    (lc_gl - obj_trans) @ R_obj_end
                                 ).detach().clone()
                         else:
-                            lc_cam = hv_cam_tmp[self.human_contact_idx_left]
+                            lc_gl = hv_gl_for_can[self.human_contact_idx_left]
                             prev_contact_left_can = (
-                                (lc_cam - obj_trans) @ R_obj_end
+                                (lc_gl - obj_trans) @ R_obj_end
                             ).detach().clone()
 
                     # -- Right hand --
@@ -1742,14 +1749,14 @@ class ContactOptimizer(DebugRenderMixin):
                         # Canonical-space positions for temporal contact loss
                         if cfg.lock_contact_from_frame0:
                             if in_contact_mask.any():
-                                rc_cam = hv_cam_tmp[self.human_contact_idx_right[in_contact_mask]]
+                                rc_gl = hv_gl_for_can[self.human_contact_idx_right[in_contact_mask]]
                                 prev_contact_right_can = (
-                                    (rc_cam - obj_trans) @ R_obj_end
+                                    (rc_gl - obj_trans) @ R_obj_end
                                 ).detach().clone()
                         else:
-                            rc_cam = hv_cam_tmp[self.human_contact_idx_right]
+                            rc_gl = hv_gl_for_can[self.human_contact_idx_right]
                             prev_contact_right_can = (
-                                (rc_cam - obj_trans) @ R_obj_end
+                                (rc_gl - obj_trans) @ R_obj_end
                             ).detach().clone()
 
                     # Render locked contact debug visualisation for frame 0.
@@ -1814,17 +1821,13 @@ class ContactOptimizer(DebugRenderMixin):
             np.savetxt(str(pose_out_dir / f"{fid:06d}.txt"), pose, fmt="%.10f")
         print(f"Saved {len(obj_poses)} object poses to {pose_out_dir}")
 
-        # Export posed meshes (OpenCV → OpenGL: rotate 180° around X)
+        # Export posed meshes (obj_pose is already OpenGL — apply directly)
         import trimesh
         mesh_out_dir = output_dir / "posed_object_meshes"
         mesh_out_dir.mkdir(parents=True, exist_ok=True)
-        rot180 = trimesh.transformations.rotation_matrix(
-            np.radians(180), [1, 0, 0],
-        )
         for i, (pose, fid) in enumerate(zip(obj_poses, self.obj_frame_ids)):
             mesh_copy = self.obj_canonical_mesh.copy()
             mesh_copy.apply_transform(pose)
-            mesh_copy.apply_transform(rot180)
             mesh_copy.export(str(mesh_out_dir / f"{fid:06d}.ply"), file_type="ply")
         print(f"Exported posed meshes to {mesh_out_dir}")
 

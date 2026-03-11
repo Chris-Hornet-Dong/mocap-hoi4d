@@ -19,10 +19,13 @@ import warnings
 import numpy as np
 
 from mocap_hoi4d.core.registry import register
-from mocap_hoi4d.core.stage_state import has_file, has_nonempty_dir, clear_outputs
+from mocap_hoi4d.core.stage_state import has_file, has_nonempty_dir, clear_outputs, publish_file, publish_dir
 from mocap_hoi4d.core.types import CoordSys, ObjectPoseSequence
 from mocap_hoi4d.core.io import load_smpl_params
-from mocap_hoi4d.coarse_align.api import CoarseAlignConfig, CoarseAlignOutput
+from mocap_hoi4d.coarse_align.api import (
+    CoarseAlignConfig, CoarseAlignOutput,
+    SMPL_ALIGNED_FILE, OBJECT_POSES_DIR,
+)
 
 
 @register("coarse_align", "depth_align")
@@ -35,7 +38,8 @@ class DepthAlignBackend:
 
         os.makedirs(config.output_dir, exist_ok=True)
 
-        aligned_file = os.path.join(config.output_dir, "smpl_params_aligned.npz")
+        aligned_file = os.path.join(config.output_dir, SMPL_ALIGNED_FILE)
+        std_pose_dir = os.path.join(config.output_dir, OBJECT_POSES_DIR)
         fp_dir = os.path.join(config.output_dir, "foundationpose_pose")
         fp_poses_dir_smooth = os.path.join(fp_dir, "debug", "ob_in_cam_gl_smoothed")
         fp_poses_dir_raw = os.path.join(fp_dir, "debug", "ob_in_cam_gl")
@@ -83,6 +87,10 @@ class DepthAlignBackend:
             if not os.path.isdir(object_pose_dir):
                 object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl")
 
+            # Publish to standard (backend-agnostic) path
+            publish_dir(object_pose_dir, std_pose_dir)
+            object_pose_dir = std_pose_dir
+
             object_poses = self._load_fp_poses(object_pose_dir, config.canonical_mesh_path)
 
         # ── Step 2: Human SMPL alignment ──────────────────────────────
@@ -115,14 +123,22 @@ class DepthAlignBackend:
         object_pose_dir = None
         canonical_mesh = config.canonical_mesh_path or None
 
+        std_pose_dir = os.path.join(config.output_dir, OBJECT_POSES_DIR)
+
         if config.canonical_mesh_path:
-            object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl_smoothed")
-            if not os.path.isdir(object_pose_dir):
-                object_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl")
-            if os.path.isdir(object_pose_dir):
-                object_poses = self._load_fp_poses(object_pose_dir, config.canonical_mesh_path)
+            # Try standard path first, then fallback to FoundationPose internal paths
+            if has_nonempty_dir(std_pose_dir, suffixes=[".txt"]):
+                object_pose_dir = std_pose_dir
             else:
-                object_pose_dir = None
+                fp_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl_smoothed")
+                if not os.path.isdir(fp_pose_dir):
+                    fp_pose_dir = os.path.join(fp_dir, "debug", "ob_in_cam_gl")
+                if os.path.isdir(fp_pose_dir):
+                    publish_dir(fp_pose_dir, std_pose_dir)
+                    object_pose_dir = std_pose_dir
+
+            if object_pose_dir:
+                object_poses = self._load_fp_poses(object_pose_dir, config.canonical_mesh_path)
 
         return CoarseAlignOutput(
             smpl_params=smpl_params,
@@ -159,7 +175,7 @@ class DepthAlignBackend:
             "--preview-renderer", params.preview_renderer,
             "--align-iters", str(params.align_iters),
             "--align-lr", str(params.align_lr),
-            "--temporal-smooth-weight", str(params.temporal_smooth_weight),
+            "--smooth-transl-weight", str(params.smooth_transl_weight),
             "--reproj-weight", str(params.reproj_weight),
             "--reproj-sigma", str(params.reproj_sigma),
             "--pose-lr-factor", str(params.pose_lr_factor),
@@ -169,8 +185,8 @@ class DepthAlignBackend:
             "--pose-smooth-alpha", str(params.pose_smooth_alpha),
         ]
 
-        if params.temporal_init:
-            cmd.append("--temporal-init")
+        if params.smooth_transl_init:
+            cmd.append("--smooth-transl-init")
         if params.optimize_all_params:
             cmd.append("--optimize-all-params")
         if params.smooth_global_orient:
