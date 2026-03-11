@@ -143,3 +143,49 @@ physical_sim:
   backend: isaacgym
   isaacgym:
     conda_env: ~/work/envs/isaacgym
+
+    # Hack to modify data.
+    manually_fix_around_x_degrees: -10
+    l_leg_freeze_until_frame: 10
+    r_leg_freeze_until_frame: 10
+
+    # Training
+    max_epochs: 15000
+    save_interval: 1000
+    num_envs: 512
+    episode_length: 150
+    dynamic_object: true
+
+    # Object reference forces
+    obj_ref_kp: 0
+    obj_ref_kd: 0
+    obj_ref_kp_orient: 0
+    obj_ref_kd_orient: 0
+    obj_ref_decay_start: 0
+    obj_ref_decay_end: 0
+
+    # Contact reward
+    contact_reward_weight: 0.2
+    contact_warmup_steps: 3
+
+    # Physics settings
+    max_depenetration_velocity: 5
+    num_position_iterations: 8
+    init_settle_steps: 30
+    settle_attract_steps: 0
+    settle_attract_radius: 0.1
+    settle_adhesion_kp: 200
+
+    # Action / reward tuning
+    action_scale_factor: 0.5
+    vel_reward_weight: 0.10
+    hand_orient_weight_scale: 0.3
+    hand_pos_related_weight_scale: 0.5
+
+    # Object termination
+    obj_reward_term_threshold: 0.1
+    obj_reward_term_steps: 5
+
+    # Video
+    video_interval: 500
+    video_layout: front

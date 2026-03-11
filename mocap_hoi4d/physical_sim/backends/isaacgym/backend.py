@@ -6,9 +6,10 @@ which runs in a separate IsaacGym conda environment.
 Pipeline steps (modes)
 ----------------------
 1. ``prepare`` – Convert SMPL + object data to IsaacGym format
-2. ``train`` – PPO training to track reference motion
-3. ``test`` – Rollout and generate video
-4. ``export`` – Export physically-plausible SMPL-X params
+2. ``preview`` – Preview prepared reference motion (no physics/RL)
+3. ``train`` – PPO training to track reference motion
+4. ``test`` – Rollout and generate video
+5. ``export`` – Export physically-plausible SMPL-X params
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ class IsaacGymBackend:
                 "Set overwrite=true to re-run."
             )
             smpl_params = load_smpl_params(exported_file)
-            smpl_params.coord_sys = CoordSys.OPENCV
+            smpl_params.coord_sys = CoordSys.OPENGL
             return PhysicalSimOutput(
                 smpl_params=smpl_params,
                 smpl_params_file=exported_file,
@@ -89,8 +90,8 @@ class IsaacGymBackend:
             # Fallback: load input params
             smpl_params = load_smpl_params(config.smpl_params_file)
 
-        # Physical simulation operates in OPENGL internally but exports OPENCV
-        smpl_params.coord_sys = CoordSys.OPENCV
+        # Physical simulation operates in OPENGL internally and exports OpenGL
+        smpl_params.coord_sys = CoordSys.OPENGL
 
         return PhysicalSimOutput(
             smpl_params=smpl_params,
@@ -119,8 +120,11 @@ class IsaacGymBackend:
             mode,
             "--smpl-model-path", os.path.expanduser(config.smpl_model_path),
             "--output-dir", config.output_dir,
-            "--device", str(config.device),
         ]
+
+        # --device is only accepted by train/test/export/preview, not prepare
+        if mode != "prepare":
+            cmd += ["--device", str(config.device)]
 
         if mode == "prepare":
             cmd += [
@@ -135,13 +139,22 @@ class IsaacGymBackend:
             if params.r_leg_freeze_until_frame > 0:
                 cmd += ["--r-leg-freeze-until-frame", str(params.r_leg_freeze_until_frame)]
 
+        elif mode == "preview":
+            cmd += ["--source", "prepared"]
+
         elif mode == "train":
             cmd += self._training_args(params)
+            # Default init-settle-dump-dir based on output_dir
+            init_settle_dump_dir = os.path.join(config.output_dir, "init_settle_dump")
+            cmd += ["--init-settle-dump-dir", init_settle_dump_dir]
 
         elif mode in ("test", "export"):
             ckpt = params.checkpoint or os.path.join(config.output_dir, "ckpt")
             cmd += ["--ckpt", ckpt]
             cmd += self._training_args(params)
+            # Default init-settle-dump-dir based on output_dir
+            init_settle_dump_dir = os.path.join(config.output_dir, "init_settle_dump")
+            cmd += ["--init-settle-dump-dir", init_settle_dump_dir]
             if mode == "test":
                 video_path = os.path.join(config.output_dir, "test_rollout.mp4")
                 cmd += [
@@ -173,7 +186,15 @@ class IsaacGymBackend:
             "--obj-ref-kd", str(params.obj_ref_kd),
             "--obj-ref-kp-orient", str(params.obj_ref_kp_orient),
             "--obj-ref-kd-orient", str(params.obj_ref_kd_orient),
+            "--obj-ref-decay-start", str(params.obj_ref_decay_start),
+            "--obj-ref-decay-end", str(params.obj_ref_decay_end),
+            "--settle-attract-steps", str(params.settle_attract_steps),
+            "--settle-attract-radius", str(params.settle_attract_radius),
+            "--settle-adhesion-kp", str(params.settle_adhesion_kp),
             "--video-interval", str(params.video_interval),
+            "--max-epochs", str(params.max_epochs),
+            "--save-interval", str(params.save_interval),
+            "--no-headless"
         ]
         if params.dynamic_object:
             args.append("--dynamic-object")

@@ -47,13 +47,12 @@ from torch.utils.tensorboard import SummaryWriter
 
 def cmd_prepare(args):
     """Prepare assets and motion data for training."""
-    from mocap_hoi4d.isaacgym_test.smplx_to_xml import smplx_to_humanoid_xml
-    from mocap_hoi4d.physical_tracking.convert_data import (
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.smplx_to_xml import smplx_to_humanoid_xml
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.convert_data import (
         load_smpl_params, load_object_poses, convert,
     )
-    from mocap_hoi4d.isaacgym_test.view_human_object import (
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.view_human_object import (
         make_fix_rotation, apply_fix_rotation_to_smpl,
-        apply_fix_rotation_to_obj_poses,
     )
     import trimesh
 
@@ -148,7 +147,18 @@ def cmd_prepare(args):
         print(f"Applying manual fix rotation: {fix_deg}° around X axis")
         R_fix = make_fix_rotation(fix_deg)
         smpl_params = apply_fix_rotation_to_smpl(smpl_params, R_fix)
-        obj_poses = apply_fix_rotation_to_obj_poses(obj_poses, R_fix)
+        # Object poses are already in OPENGL space; apply fix rotation directly.
+        new_poses = []
+        for pose in obj_poses:
+            R_gl = pose[:3, :3].astype(np.float64)
+            t_gl = pose[:3, 3].astype(np.float64)
+            R_gl = R_fix @ R_gl
+            t_gl = R_fix @ t_gl
+            p = np.eye(4, dtype=pose.dtype)
+            p[:3, :3] = R_gl.astype(pose.dtype)
+            p[:3, 3] = t_gl.astype(pose.dtype)
+            new_poses.append(p)
+        obj_poses = new_poses
 
     motion_data = convert(
         smpl_params, obj_poses, skeleton_nodes,
@@ -156,6 +166,7 @@ def cmd_prepare(args):
         smpl_model_path=os.path.expanduser(args.smpl_model_path),
         l_leg_freeze_until_frame=getattr(args, "l_leg_freeze_until_frame", 0),
         r_leg_freeze_until_frame=getattr(args, "r_leg_freeze_until_frame", 0),
+        obj_already_opengl=True,
     )
     motion_json = os.path.join(args.output_dir, "motion.json")
     import json
@@ -190,9 +201,9 @@ def load_metadata(output_dir):
 
 
 def create_env(args, n_envs, metadata):
-    from mocap_hoi4d.physical_tracking.env import TrackingHumanoid
-    from mocap_hoi4d.physical_tracking import config
-    from mocap_hoi4d.isaacgym_test.view_human_object import (
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.env import TrackingHumanoid
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking import config
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.view_human_object import (
         compute_ground_height,
         load_object_poses as load_obj_poses_raw,
         load_smpl_params as load_smpl_raw,
@@ -309,8 +320,8 @@ def create_env(args, n_envs, metadata):
 
 def cmd_train(args):
     """Train the physical tracking policy."""
-    from mocap_hoi4d.physical_tracking.models import ACModel
-    from mocap_hoi4d.physical_tracking import config
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.models import ACModel
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking import config
     from isaacgym import gymapi
 
     metadata = load_metadata(args.output_dir)
@@ -327,13 +338,19 @@ def cmd_train(args):
         gamma=0.95,
         lambda_=0.95,
         max_epochs=1000000,
-        save_interval=50000,
+        save_interval=500,
         log_interval=50,
         terminate_reward=-1,
         video_interval=500,
     )
     if hasattr(config, "training_params"):
         TRAINING_PARAMS.update(config.training_params)
+
+    # CLI overrides for training schedule
+    if getattr(args, "max_epochs", None) is not None:
+        TRAINING_PARAMS["max_epochs"] = args.max_epochs
+    if getattr(args, "save_interval", None) is not None:
+        TRAINING_PARAMS["save_interval"] = args.save_interval
 
     # Seed
     seed = args.seed
@@ -631,14 +648,12 @@ def cmd_train(args):
                     if env.dynamic_object and obj_ref_kp_init > 0:
                         logger.add_scalar("train/obj_ref_kp", env.obj_ref_kp, epoch)
 
-            if epoch % 50 == 0:
+            if epoch % TRAINING_PARAMS["save_interval"] == 0:
                 state = dict(
                     model=model.state_dict(),
                     optimizer=optimizer.state_dict(),
                     epoch=epoch,
                 )
-                torch.save(state, ckpt_file)
-            if epoch % TRAINING_PARAMS["save_interval"] == 0:
                 torch.save(state, ckpt_file + f"-{epoch}")
 
             VIDEO_INTERVAL = getattr(args, "video_interval", 0) or TRAINING_PARAMS.get("video_interval", 0)
@@ -819,7 +834,7 @@ def _record_rollout_video(env, model, epoch, video_dir, max_steps=300,
 
 def cmd_test(args):
     """Visual test of trained policy."""
-    from mocap_hoi4d.physical_tracking.models import ACModel
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.models import ACModel
 
     metadata = load_metadata(args.output_dir)
     device = torch.device(args.device)
@@ -886,7 +901,7 @@ def cmd_test(args):
 def _export_frames_to_smplx(frames, metadata, output_dir, smpl_model_path):
     """Convert collected pose frames to SMPLX npz + object poses and save."""
     from scipy.spatial.transform import Rotation as Rot
-    from mocap_hoi4d.physical_tracking.convert_data import (
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.convert_data import (
         SMPLX_BODY_JOINT_NAMES, SMPLX_LHAND_JOINT_NAMES, SMPLX_RHAND_JOINT_NAMES,
     )
 
@@ -896,7 +911,7 @@ def _export_frames_to_smplx(frames, metadata, output_dir, smpl_model_path):
     R_fix = None
     R_fix_inv = None
     if fix_deg != 0.0:
-        from mocap_hoi4d.isaacgym_test.view_human_object import make_fix_rotation
+        from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.view_human_object import make_fix_rotation
         R_fix = make_fix_rotation(fix_deg)
         R_fix_inv = R_fix.T  # orthogonal → inverse == transpose
         # pelvis_offset in the rotated (sim) coordinate system
@@ -904,7 +919,7 @@ def _export_frames_to_smplx(frames, metadata, output_dir, smpl_model_path):
     else:
         pelvis_offset_sim = pelvis_offset_orig.copy()
 
-    from mocap_hoi4d.isaacgym_test.view_human_object import (
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.view_human_object import (
         compute_ground_height as _cgh,
         load_object_poses as _lop,
         load_smpl_params as _lsp,
@@ -1022,7 +1037,7 @@ def _export_frames_to_smplx(frames, metadata, output_dir, smpl_model_path):
 
 def cmd_export(args):
     """Export trained tracking result back to SMPLX npz + object poses."""
-    from mocap_hoi4d.physical_tracking.models import ACModel
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.models import ACModel
 
     metadata = load_metadata(args.output_dir)
     device = torch.device(args.device)
@@ -1217,7 +1232,7 @@ def cmd_preview(args):
     # offset as well.
     fix_deg = metadata.get("manually_fix_around_x_degrees", 0.0)
     if fix_deg != 0.0:
-        from mocap_hoi4d.isaacgym_test.view_human_object import make_fix_rotation
+        from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.view_human_object import make_fix_rotation
         R_fix = make_fix_rotation(fix_deg)
         pelvis_offset = (R_fix @ pelvis_offset.astype(np.float64)).astype(np.float32)
         print(f"Rotated pelvis_offset by {fix_deg}°: {pelvis_offset}")
@@ -1234,7 +1249,7 @@ def _cmd_preview_raw(args, metadata, compute_device, pelvis_offset):
     """Preview from original SMPLX params + object poses (same as view_human_object.py)."""
     import math
     from isaacgym import gymapi, gymtorch
-    from mocap_hoi4d.isaacgym_test.view_human_object import (
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.view_human_object import (
         load_smpl_params, load_object_poses, cam_pose_to_opengl,
         rotmat_to_quat_xyzw, aa_to_quat_xyzw, smplx_to_dof_targets,
         compute_ground_height, load_cam_K,
@@ -1338,7 +1353,7 @@ def _cmd_preview_prepared(args, metadata, compute_device, pelvis_offset):
     """
     import math
     from isaacgym import gymapi, gymtorch
-    from mocap_hoi4d.physical_tracking.ref_motion import ReferenceMotion
+    from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.ref_motion import ReferenceMotion
 
     print("=" * 60)
     print("Preview source: PREPARED (motion.json via ReferenceMotion)")
@@ -1398,7 +1413,7 @@ def _cmd_preview_prepared(args, metadata, compute_device, pelvis_offset):
 
     # Compute ground height: use object mesh for accuracy
     try:
-        from mocap_hoi4d.isaacgym_test.view_human_object import (
+        from mocap_hoi4d.physical_sim.backends.isaacgym.physical_tracking.view_human_object import (
             load_object_poses as load_obj_poses_raw,
             compute_ground_height,
             load_smpl_params as load_smpl_raw,
@@ -1543,6 +1558,10 @@ def main():
                          help="Record a rollout video every N epochs (0=disabled)")
     p_train.add_argument("--video-layout", choices=["grid", "front"], default="grid",
                          help="Video layout: 'grid' = 2x2 (front/left/right/top), 'front' = front-view only")
+    p_train.add_argument("--max-epochs", type=int, default=None,
+                         help="Maximum number of training epochs (default: from config, 1000000)")
+    p_train.add_argument("--save-interval", type=int, default=None,
+                         help="Save a numbered checkpoint every N epochs (default: from config, 50000)")
     p_train.add_argument("--dynamic-object", action="store_true",
                          help="Make object dynamic (driven by contact forces, not kinematic)")
     p_train.add_argument("--obj-ref-kp", type=float, default=0.0,

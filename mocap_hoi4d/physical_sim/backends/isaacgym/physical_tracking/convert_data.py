@@ -97,11 +97,17 @@ def load_object_poses(pose_dir: str) -> List[np.ndarray]:
     return poses
 
 
+def pose_4x4_to_t_R(pose_4x4: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract (translation, rotation_matrix) from a 4x4 pose (already in target space)."""
+    return pose_4x4[:3, 3].astype(np.float64), pose_4x4[:3, :3].astype(np.float64)
+
+
 def detect_contact_frames(
     smpl_params: Dict[str, np.ndarray],
     obj_poses: List[np.ndarray],
     smpl_model_path: str,
     distance_threshold: float = 0.08,
+    obj_already_opengl: bool = False,
 ) -> List[int]:
     """Detect frames where hand vertices are close to the object."""
     try:
@@ -146,7 +152,10 @@ def detect_contact_frames(
         rwrist = joints[21]
 
         # Get object in OpenGL space
-        t_gl, R_gl = cam_pose_to_opengl(obj_poses[fi])
+        if obj_already_opengl:
+            t_gl, R_gl = pose_4x4_to_t_R(obj_poses[fi])
+        else:
+            t_gl, R_gl = cam_pose_to_opengl(obj_poses[fi])
         # Check distance from wrists to object center
         dist_l = np.linalg.norm(lwrist - t_gl)
         dist_r = np.linalg.norm(rwrist - t_gl)
@@ -166,13 +175,17 @@ def convert(
     smpl_model_path: str | None = None,
     l_leg_freeze_until_frame: int = 0,
     r_leg_freeze_until_frame: int = 0,
+    obj_already_opengl: bool = False,
 ) -> dict:
     """Convert SMPLX params + object poses to ref_motion JSON format."""
     n_frames = min(len(smpl_params["transl"]), len(obj_poses))
 
     # Detect contact frames
     if smpl_model_path:
-        contact_frames = detect_contact_frames(smpl_params, obj_poses[:n_frames], smpl_model_path)
+        contact_frames = detect_contact_frames(
+            smpl_params, obj_poses[:n_frames], smpl_model_path,
+            obj_already_opengl=obj_already_opengl,
+        )
     else:
         contact_frames = list(range(n_frames))
     contact_set = set(contact_frames)
@@ -224,7 +237,10 @@ def convert(
                     frame[jname] = aa_to_quat_xyzw(rhp[jidx])
 
         # --- Object pose ---
-        t_gl, R_gl = cam_pose_to_opengl(obj_poses[fi])
+        if obj_already_opengl:
+            t_gl, R_gl = pose_4x4_to_t_R(obj_poses[fi])
+        else:
+            t_gl, R_gl = cam_pose_to_opengl(obj_poses[fi])
         q_gl = rotmat_to_quat_xyzw(R_gl)
         frame[object_name] = [t_gl.tolist(), q_gl]
 

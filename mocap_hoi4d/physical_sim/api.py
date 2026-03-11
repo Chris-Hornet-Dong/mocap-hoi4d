@@ -39,7 +39,7 @@ class IsaacGymParams:
 
     conda_env: str = "~/work/envs/isaacgym"
 
-    # Run mode: "prepare", "train", "test", "export", or "all"
+    # Run mode: "prepare", "preview", "train", "test", "export", or "all"
     mode: str = "all"
     checkpoint: Optional[str] = None
 
@@ -53,6 +53,8 @@ class IsaacGymParams:
     obj_ref_kd: float = 0.0
     obj_ref_kp_orient: float = 0.0
     obj_ref_kd_orient: float = 0.0
+    obj_ref_decay_start: int = 0
+    obj_ref_decay_end: int = 0
 
     # Contact reward
     contact_reward_weight: float = 0.2
@@ -62,6 +64,9 @@ class IsaacGymParams:
     max_depenetration_velocity: float = 5.0
     num_position_iterations: int = 8
     init_settle_steps: int = 30
+    settle_attract_steps: int = 0
+    settle_attract_radius: float = 0.08
+    settle_adhesion_kp: float = 0.0
 
     # Action scale
     action_scale_factor: float = 0.5
@@ -77,6 +82,10 @@ class IsaacGymParams:
     manually_fix_around_x_degrees: Optional[float] = None
     l_leg_freeze_until_frame: int = 0
     r_leg_freeze_until_frame: int = 0
+
+    # Training schedule
+    max_epochs: int = 1000000
+    save_interval: int = 500
 
     # Video
     video_interval: int = 500

@@ -37,37 +37,35 @@ fi
 # 分阶段运行（每个 backend 内部自动检测是否已有结果并决定跳过）
 # ============================================================================
 
-echo "════ Stage 1: Preprocessing ════"
-python -m mocap_hoi4d run "$CONFIG" \
-  stages=[preprocessing] \
-  "${OVERWRITE_OVERRIDE[@]}" \
-  "${EXTRA_OVERRIDES[@]}"
+# echo "════ Stage 1: Preprocessing ════"
+# python -m mocap_hoi4d run "$CONFIG" \
+#   stages=[preprocessing] \
+#   "${OVERWRITE_OVERRIDE[@]}" \
+#   "${EXTRA_OVERRIDES[@]}"
 
-echo "════ Stage 2a: Human Reconstruction ════"
-python -m mocap_hoi4d run "$CONFIG" \
-  stages=[human_recon] \
-  "${OVERWRITE_OVERRIDE[@]}" \
-  "${EXTRA_OVERRIDES[@]}"
+# echo "════ Stage 2a: Human Reconstruction ════"
+# python -m mocap_hoi4d run "$CONFIG" \
+#   stages=[human_recon] \
+#   "${OVERWRITE_OVERRIDE[@]}" \
+#   "${EXTRA_OVERRIDES[@]}"
 
-echo "════ Stage 2b: Object Reconstruction ════"
-python -m mocap_hoi4d run "$CONFIG" \
-  stages=[object_recon] \
-  "${OVERWRITE_OVERRIDE[@]}" \
-  "${EXTRA_OVERRIDES[@]}"
+# echo "════ Stage 2b: Object Reconstruction ════"
+# python -m mocap_hoi4d run "$CONFIG" \
+#   stages=[object_recon] \
+#   "${OVERWRITE_OVERRIDE[@]}" \
+#   "${EXTRA_OVERRIDES[@]}"
 
-echo "════ Stage 3: Coarse Alignment ════"
-python -m mocap_hoi4d run "$CONFIG" \
-  stages=[coarse_align] \
-  "${OVERWRITE_OVERRIDE[@]}" \
-  "${EXTRA_OVERRIDES[@]}"
+# echo "════ Stage 3: Coarse Alignment ════"
+# python -m mocap_hoi4d run "$CONFIG" \
+#   stages=[coarse_align] \
+#   "${OVERWRITE_OVERRIDE[@]}" \
+#   "${EXTRA_OVERRIDES[@]}"
 
-echo "════ Stage 4: Contact Optimization ════"
-python -m mocap_hoi4d run "$CONFIG" \
-  stages=[contact_opt] \
-  "${OVERWRITE_OVERRIDE[@]}" \
-  "${EXTRA_OVERRIDES[@]}"
-
-exit
+# echo "════ Stage 4: Contact Optimization ════"
+# python -m mocap_hoi4d run "$CONFIG" \
+#   stages=[contact_opt] \
+#   "${OVERWRITE_OVERRIDE[@]}" \
+#   "${EXTRA_OVERRIDES[@]}"
 
 echo "════ Stage 5: Physical Simulation ════"
 python -m mocap_hoi4d run "$CONFIG" \
