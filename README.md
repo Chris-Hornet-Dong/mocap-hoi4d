@@ -210,8 +210,6 @@ mocap-hoi4d/
 │   │               ├── config.py     #      训练配置
 │   │               └── utils.py
 │   │
-│   └── _legacy/                      # 旧版脚本（保留作为参考）
-│
 ├── scripts/                          # 运行脚本
 │   ├── lift-chair/
 │   │   ├── lift-chair.yaml            #   场景配置文件
