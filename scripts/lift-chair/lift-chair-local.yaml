@@ -1,0 +1,148 @@
+# ============================================================================
+# lift-chair — local paths for this machine
+# ============================================================================
+# Usage:
+#   python -m mocap_hoi4d run scripts/lift-chair/lift-chair-local.yaml
+# ============================================================================
+
+video_path: assets/demo/lift-chair/video.mp4
+output_root: outputs/lift-chair-local
+
+smpl_model_path: /data/ydongbd/deco/data/models
+smpl_model_type: smplx
+gender: neutral
+fps: 30.0
+device: cuda
+
+preprocessing:
+  backend: sam3_moge
+  sam3_moge:
+    # Leave blank to let the backend use the library default / HF ID.
+    sam3_checkpoint: ""
+    moge_checkpoint: ""
+    human_prompt: person
+    human_obj_id: 0
+    object_prompt: chair
+    object_obj_id: 0
+
+human_recon:
+  backend: sam3d_mhr
+  sam3d_mhr:
+    model_path: /data/ydongbd/sam-3d-body/checkpoints/sam-3d-body-dinov3
+    sam_3d_body_dir: /data/ydongbd/sam-3d-body
+    hamer_dir: /data/ydongbd/mocap-hoi4d/external/hamer
+
+object_recon:
+  backend: sam3d
+  sam3d:
+    sam3d_objects_dir: /data/ydongbd/sam-3d-objects
+    config_path: /data/ydongbd/sam-3d-objects/checkpoints/hf/pipeline.yaml
+
+coarse_align:
+  backend: depth_align
+  depth_align:
+    align_iters: 500
+    align_lr: 0.01
+    reproj_weight: 2.0
+    reproj_sigma: 3.0
+    optimize_all_params: true
+    pose_lr_factor: 0.5
+    pose_reg_weight: 0.05
+    joint2d_weight: 0.02
+    smooth_transl_init: true
+    smooth_transl_weight: 0.1
+    smooth_global_orient: true
+    global_orient_smooth_alpha: 0.8
+    smooth_pose: true
+    pose_smooth_alpha: 0.8
+    preview_renderer: sam3d
+    foundationpose_python: /data/ydongbd/miniconda3/envs/foundationpose/bin/python
+
+contact_opt:
+  backend: default
+  human_contact_mesh: assets/demo/lift-chair/contact-human-smplx.obj
+  object_contact_mesh: assets/demo/lift-chair/contact-object-sam3do.ply
+  auto_object_contact_mesh:
+    enabled: true
+    icp_threshold: 0.15
+    icp_max_iter: 200
+    output_subdir: contact_annotation
+    output_suffix: -canonical-autogen
+  human_obj_id: 0
+  object_obj_id: 0
+  default:
+    num_iters: 500
+    hand_refine_iters: 0
+    optimize_hand_pose: true
+    freeze_global_and_lower: true
+    max_obj_vertices: 2000
+    w_depth_human: 10.0
+    w_depth_object: 10.0
+    w_contact: 50.0
+    w_penetration: 10.0
+    w_hand_penetration: 20.0
+    w_smpl_pose_reg: 0.05
+    w_smpl_global_reg: 1.0
+    w_smpl_transl_reg: 0.1
+    w_hand_pca_prior: 3.0
+    w_obj_pose_reg_frame0: 0.5
+    w_temporal_smpl: 3.0
+    w_temporal_smpl_orient: 3.0
+    w_temporal_smpl_pose: 3.0
+    w_temporal_head: 10.0
+    w_temporal_hand: 1.0
+    w_temporal_obj: 1.5
+    w_temporal_obj_rot: 1.5
+    w_temporal_contact: 5.0
+    mano_nonframe0_scale: 0.3
+    mano_jitter_threshold: 3.0
+    mano_jitter_scale: 0.05
+    w_hand_frame0_prior: 1.0
+    lock_contact_from_frame0: true
+    w_lock_contact: 100.0
+    w_hand_keypoints: 0.0
+    w_refine_hand_keypoints: 0.0
+    w_mano_hand_prior: 3.0
+    w_refine_mano_hand_prior: 8.0
+    w_mano_wrist_prior: 1.5
+    w_refine_mano_wrist_prior: 5.0
+    w_refine_contact: 60.0
+    w_refine_coverage: 40.0
+    w_refine_penetration: 30.0
+    w_refine_pca: 0.3
+    w_refine_non_contact_repulsion: 40.0
+    refine_pca_comps: 45
+    render_preview: true
+    debug_first_frame: true
+    debug_num_frames: 1
+    debug_iter_interval: 10
+
+physical_sim:
+  backend: isaacgym
+  isaacgym:
+    conda_env: ""
+    manually_fix_around_x_degrees: -10
+    l_leg_freeze_until_frame: 10
+    r_leg_freeze_until_frame: 10
+    max_epochs: 15000
+    save_interval: 1000
+    num_envs: 512
+    episode_length: 150
+    dynamic_object: true
+    obj_ref_kp: 0
+    obj_ref_kd: 0
+    obj_ref_kp_orient: 0
+    obj_ref_kd_orient: 0
+    contact_reward_weight: 0.2
+    contact_warmup_steps: 3
+    max_depenetration_velocity: 5
+    num_position_iterations: 8
+    init_settle_steps: 30
+    action_scale_factor: 0.5
+    vel_reward_weight: 0.10
+    hand_orient_weight_scale: 0.3
+    hand_pos_related_weight_scale: 0.5
+    obj_reward_term_threshold: 0.1
+    obj_reward_term_steps: 5
+    video_interval: 500
+    video_layout: front

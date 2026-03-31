@@ -13,6 +13,7 @@ Object pose tracking (FoundationPose) is handled by the coarse_align stage.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import warnings
 from pathlib import Path
@@ -20,6 +21,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+import trimesh
 
 from mocap_hoi4d.core.registry import register
 from mocap_hoi4d.core.stage_state import has_file, clear_outputs, publish_file
@@ -241,11 +243,18 @@ class Sam3dBackend:
         glb.vertices = verts.cpu().numpy()
         glb.faces = glb.faces[:, [0, 2, 1]]
 
+        export_dir = output_prefix
+        export_dir.mkdir(parents=True, exist_ok=True)
         export_transformed_mesh_glb(
             verts.clone(), glb.copy(), center, quat, translation, scale,
-            str(output_prefix.with_suffix(".glb")),
+            str(export_dir),
         )
-        export_transformed_mesh_glb(
-            verts.clone(), glb.copy(), center, quat, translation, scale,
-            str(output_prefix.with_suffix(".ply")),
-        )
+
+        exported_glb = export_dir / "result.glb"
+        target_glb = output_prefix.with_suffix(".glb")
+        target_ply = output_prefix.with_suffix(".ply")
+        if not exported_glb.exists():
+            raise FileNotFoundError(f"SAM3D-Objects export missing: {exported_glb}")
+
+        shutil.copyfile(exported_glb, target_glb)
+        trimesh.load(str(exported_glb), force="mesh", process=False).export(str(target_ply))

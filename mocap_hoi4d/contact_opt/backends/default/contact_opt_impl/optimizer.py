@@ -324,11 +324,11 @@ class ContactOptimizer(DebugRenderMixin):
                 self._mano_global_orient_right = {}
             for i, fidx in enumerate(kp_frame_indices):
                 fidx = int(fidx)
+                if has_2d_kp and left_det[i]:
+                    self._hand_kp_left[fidx] = torch.as_tensor(
+                        left_kps[i, :, :2], device=self.device, dtype=torch.float32,
+                    )  # (21, 2)
                 if left_det[i]:
-                    if has_2d_kp:
-                        self._hand_kp_left[fidx] = torch.as_tensor(
-                            left_kps[i, :, :2], device=self.device, dtype=torch.float32,
-                        )  # (21, 2)
                     if has_mano:
                         self._mano_hand_pose_left[fidx] = torch.as_tensor(
                             kp_data["left_mano_hand_pose"][i],
@@ -341,11 +341,11 @@ class ContactOptimizer(DebugRenderMixin):
                             kp_data["left_mano_global_orient"][i],
                             device=self.device, dtype=torch.float32,
                         )  # (3,) axis-angle
+                if has_2d_kp and right_det[i]:
+                    self._hand_kp_right[fidx] = torch.as_tensor(
+                        right_kps[i, :, :2], device=self.device, dtype=torch.float32,
+                    )  # (21, 2)
                 if right_det[i]:
-                    if has_2d_kp:
-                        self._hand_kp_right[fidx] = torch.as_tensor(
-                            right_kps[i, :, :2], device=self.device, dtype=torch.float32,
-                        )  # (21, 2)
                     if has_mano:
                         self._mano_hand_pose_right[fidx] = torch.as_tensor(
                             kp_data["right_mano_hand_pose"][i],
@@ -729,9 +729,7 @@ class ContactOptimizer(DebugRenderMixin):
                 obj_aa_input_ref = None
 
             # Optimizer
-            opt_params = [
-                {"params": smpl_pose, "lr": cfg.lr_smpl_pose},
-            ]
+            opt_params = [{"params": smpl_pose, "lr": cfg.lr_smpl_pose}]
             if not _freeze:
                 opt_params.append({"params": smpl_transl, "lr": cfg.lr_smpl_transl})
                 opt_params.append({"params": smpl_orient, "lr": cfg.lr_smpl_orient})
@@ -1024,7 +1022,13 @@ class ContactOptimizer(DebugRenderMixin):
 
                 # 6d. Hand 2D keypoint reprojection loss
                 # Only applied on first frame; non-first frames skip (too noisy).
-                if cfg.w_hand_keypoints > 0 and self._hand_kp_left is not None and K is not None and seq_i == 0:
+                _use_kp_main = (
+                    cfg.w_hand_keypoints > 0
+                    and self._hand_kp_left is not None
+                    and K is not None
+                    and seq_i == 0
+                )
+                if _use_kp_main:
                     l_kp = torch.tensor(0.0, device=cfg.device)
                     if frame_idx in self._hand_kp_left:
                         l_kp = l_kp + hand_keypoint_loss(
@@ -1464,7 +1468,13 @@ class ContactOptimizer(DebugRenderMixin):
 
                     # R7. Hand 2D keypoint reprojection loss
                     # Only applied on first frame; non-first frames skip (too noisy).
-                    if cfg.w_refine_hand_keypoints > 0 and self._hand_kp_left is not None and K is not None and seq_i == 0:
+                    _use_kp_refine = (
+                        cfg.w_refine_hand_keypoints > 0
+                        and self._hand_kp_left is not None
+                        and K is not None
+                        and seq_i == 0
+                    )
+                    if _use_kp_refine:
                         l_rkp = torch.tensor(0.0, device=cfg.device)
                         if frame_idx in self._hand_kp_left:
                             l_rkp = l_rkp + hand_keypoint_loss(

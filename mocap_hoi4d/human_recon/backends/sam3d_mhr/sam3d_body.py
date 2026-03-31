@@ -14,6 +14,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from tqdm import tqdm
 
 
@@ -90,14 +91,14 @@ def _load_mask_for_frame(masks_dir: Path, frame_idx: int, shape_hw: tuple[int, i
     return _merge_object_masks(masks_dir, frame_idx, shape_hw)
 
 
-def _build_cam_intrinsics(moge_npz_path: Path) -> np.ndarray:
+def _build_cam_intrinsics(moge_npz_path: Path) -> torch.Tensor:
     data = np.load(moge_npz_path)
     if "intrinsics_denormalized" not in data:
         raise KeyError(f"Missing 'intrinsics_denormalized' in {moge_npz_path}")
     intrinsics = data["intrinsics_denormalized"]
     if intrinsics.shape != (3, 3):
         raise ValueError(f"Expected (3,3) intrinsics, got {intrinsics.shape}")
-    return intrinsics[None]
+    return torch.from_numpy(intrinsics[None]).float()
 
 
 def _export_preview_mp4(preview_frames: list[Path], out_path: Path, fps: float) -> None:

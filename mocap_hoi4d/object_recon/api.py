@@ -45,8 +45,39 @@ class Sam3dObjParams:
 
 @dataclass
 class Hy3dParams:
-    """Parameters specific to the ``hy3d`` backend (placeholder)."""
-    pass
+    """Parameters specific to the ``hy3d`` backend.
+
+    When ``canonical_mesh_path`` is set on the parent config, the mesh is used
+    directly.  Otherwise the full Gemini inpaint + Hunyuan3D-2.1 pipeline runs.
+    """
+
+    gemini_api_key: str = ""          # Falls back to $GEMINI_API_KEY env var
+    gemini_model: str = "gemini-3-pro-image-preview"
+    hunyuan3d_model: str = "tencent/Hunyuan3D-2.1"
+    rembg_session: str = "bria-rmbg"
+    frame_index: int = 0
+    inpaint_prompt: str = (
+        "Inpaint the occluded/missing parts of the object and reconstruct "
+        "a complete version of the same object.\n\n"
+        "Hard constraints (must preserve):\n"
+        "Preserve the exact visible shape / silhouette / contour of the object in the crop.\n"
+        "Keep the object in the exact same location, same scale, and same orientation.\n"
+        "Keep the same framing/crop (do not recenter, rotate, or zoom).\n"
+        "Preserve the object's material, texture, color, and lighting direction.\n"
+        "Do not modify areas outside the inpaint region.\n\n"
+        "What to do:\n"
+        "Reconstruct the hidden/occluded portions so the object looks complete and natural.\n"
+        "Fill missing geometry and texture with realistic continuation.\n"
+        "Maintain clean edges and object boundaries.\n\n"
+        "Output requirements:\n"
+        "Return the result as an isolated object on a black background.\n"
+        "PNG output with transparency.\n"
+        "Generate a higher-resolution render (ultra sharp details, clean edges, "
+        "no artifacts, no blur, no halo/fringing).\n\n"
+        "Do not change object position, scale, angle, or crop. "
+        "No extra objects, no duplicated parts, no background, no shadows, "
+        "no color shift, no style change, no blur, no watermark, no text."
+    )
 
 
 # ---------------------------------------------------------------------------

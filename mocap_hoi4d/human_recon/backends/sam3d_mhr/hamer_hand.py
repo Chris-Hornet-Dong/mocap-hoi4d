@@ -337,7 +337,7 @@ def _run_hamer_on_frame(
             cx = img_w / 2.0
             cy = img_h / 2.0
 
-            # Project wrist (index 0) to 2D for hand assignment
+            # Project wrist (index 0) to 2D for assignment
             wrist_3d = kp3d[0] + cam_t_tensor
             z_val = wrist_3d[2].clamp(min=1e-6)
             wrist_u = (focal * wrist_3d[0] / z_val + cx).item()

@@ -24,6 +24,11 @@ from typing import Optional
 
 from omegaconf import DictConfig, OmegaConf
 
+from .contact_annotation_utils import (
+    default_contact_remap_output_path,
+    resolve_object_contact_mesh,
+)
+
 
 # ---------------------------------------------------------------------------
 # Config loading helpers
@@ -110,7 +115,7 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
 
     # ── Stage 1: Preprocessing ──────────────────────────────────────
     if "preprocessing" in stages:
-        from .preprocessing.api import PreprocessingConfig, Sam3MogeParams, run as run_preproc
+        from .preprocessing.api import PreprocessingConfig, Sam3MogeParams, GdinoSam2MogeParams, run as run_preproc
 
         stage_cfg = cfg.preprocessing
         backend_name = stage_cfg.backend
@@ -125,6 +130,9 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             backend=backend_name,
             sam3_moge=Sam3MogeParams(
                 **OmegaConf.to_container(stage_cfg.get("sam3_moge", {}), resolve=True),
+            ),
+            gdino_sam2_moge=GdinoSam2MogeParams(
+                **OmegaConf.to_container(stage_cfg.get("gdino_sam2_moge", {}), resolve=True),
             ),
         )
         result.preprocessing_output = run_preproc(preproc_cfg)
@@ -198,7 +206,7 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
     # ── Stage 3: Coarse Alignment ───────────────────────────────────
     if "coarse_align" in stages:
         from .coarse_align.api import (
-            CoarseAlignConfig, DepthAlignParams, run as run_align,
+            CoarseAlignConfig, DepthAlignParams, Track4WorldParams, run as run_align,
         )
 
         stage_cfg = cfg.coarse_align
@@ -235,6 +243,9 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             depth_align=DepthAlignParams(
                 **OmegaConf.to_container(stage_cfg.get("depth_align", {}), resolve=True),
             ),
+            track4world=Track4WorldParams(
+                **OmegaConf.to_container(stage_cfg.get("track4world", {}), resolve=True),
+            ),
         )
         result.coarse_align_output = run_align(align_cfg)
         print(f"✓ Coarse alignment complete → {align_cfg.output_dir}")
@@ -269,6 +280,12 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             human.hamer_hand_file if human and human.hamer_hand_file
             else _infer_hamer_hand_file(output_root)
         )
+        object_contact_mesh = _resolve_object_contact_mesh_for_contact_opt(
+            stage_cfg=stage_cfg,
+            output_root=output_root,
+            canonical_mesh=canonical_mesh or "",
+            overwrite=cfg.get("overwrite", False),
+        )
 
         preproc_dir = os.path.join(output_root, "preprocessed")
         co_cfg = ContactOptConfig(
@@ -279,7 +296,7 @@ def run_pipeline(cfg: DictConfig) -> PipelineResult:
             object_pose_dir=object_pose_dir,
             object_mesh_file=canonical_mesh or "",
             human_contact_mesh=stage_cfg.get("human_contact_mesh", ""),
-            object_contact_mesh=stage_cfg.get("object_contact_mesh", ""),
+            object_contact_mesh=object_contact_mesh,
             depth_dir=preproc.depth_maps.depth_dir if preproc else os.path.join(preproc_dir, "depths"),
             human_mask_dir=preproc.human_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "human"),
             object_mask_dir=preproc.object_masks.masks_dir if preproc else os.path.join(preproc_dir, "masks", "object"),
@@ -360,6 +377,71 @@ def _first_existing(*candidates: str) -> str:
         if p and os.path.exists(p):
             return p
     return ""
+
+
+def _resolve_object_contact_mesh_for_contact_opt(
+    *,
+    stage_cfg: DictConfig,
+    output_root: str,
+    canonical_mesh: str,
+    overwrite: bool,
+) -> str:
+    """Resolve a topology-compatible object contact mesh for contact_opt."""
+
+    source_contact_mesh = stage_cfg.get("object_contact_mesh", "")
+    if not source_contact_mesh:
+        return ""
+
+    auto_cfg = stage_cfg.get("auto_object_contact_mesh") or {}
+    if not auto_cfg.get("enabled", True):
+        return source_contact_mesh
+
+    if not canonical_mesh:
+        print(
+            "[contact_opt] Canonical mesh not found before contact optimization; "
+            "using configured object_contact_mesh without topology check.",
+        )
+        return source_contact_mesh
+
+    output_mesh = default_contact_remap_output_path(
+        source_contact_mesh=source_contact_mesh,
+        output_root=output_root,
+        output_subdir=auto_cfg.get("output_subdir", "contact_annotation"),
+        output_suffix=auto_cfg.get("output_suffix", "-canonical-autogen"),
+    )
+    resolution = resolve_object_contact_mesh(
+        source_contact_mesh=source_contact_mesh,
+        target_canonical_mesh=canonical_mesh,
+        output_mesh=output_mesh,
+        overwrite=overwrite,
+        icp_threshold=float(auto_cfg.get("icp_threshold", 0.15)),
+        icp_max_iter=int(auto_cfg.get("icp_max_iter", 200)),
+    )
+
+    if resolution.topology_match:
+        print(
+            "[contact_opt] Object contact mesh topology matches canonical mesh; "
+            f"using '{resolution.resolved_mesh_path}'.",
+        )
+    elif resolution.reused_existing:
+        print(
+            "[contact_opt] Object contact mesh topology mismatch detected; "
+            f"using cached remapped mesh '{resolution.resolved_mesh_path}'.",
+        )
+    elif resolution.generated_now and resolution.stats is not None:
+        stats = resolution.stats
+        print(
+            "[contact_opt] Object contact mesh topology mismatch detected; "
+            f"generated remapped mesh '{resolution.resolved_mesh_path}'.",
+        )
+        print(
+            "[contact_opt]   transfer stats: "
+            f"fitness={stats.icp_fitness:.6f}, rmse={stats.icp_rmse:.6f}, "
+            f"nn_mean={stats.nn_mean:.6f}, output_red={stats.output_red}, "
+            f"output_green={stats.output_green}",
+        )
+
+    return str(resolution.resolved_mesh_path)
 
 
 def _infer_smpl_params_file(output_root: str) -> str:
@@ -443,6 +525,7 @@ def _import_all_backends() -> None:
     """Import all backend modules to trigger @register decorators."""
     # Preprocessing
     import mocap_hoi4d.preprocessing.backends.sam3_moge  # noqa: F401
+    import mocap_hoi4d.preprocessing.backends.gdino_sam2_moge  # noqa: F401
 
     # Human reconstruction
     import mocap_hoi4d.human_recon.backends.sam3d_mhr  # noqa: F401
@@ -454,6 +537,7 @@ def _import_all_backends() -> None:
 
     # Coarse alignment
     import mocap_hoi4d.coarse_align.backends.depth_align  # noqa: F401
+    import mocap_hoi4d.coarse_align.backends.track4world  # noqa: F401
 
     # Contact optimization
     import mocap_hoi4d.contact_opt.backends.default  # noqa: F401

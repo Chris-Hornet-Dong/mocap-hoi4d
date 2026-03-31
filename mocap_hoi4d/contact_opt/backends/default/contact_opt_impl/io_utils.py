@@ -62,6 +62,12 @@ def load_depth_and_intrinsics(path: Path) -> tuple[np.ndarray, np.ndarray]:
 def depth_mask_to_points(depth, mask, K):
     """Convert masked depth to 3D points in OpenGL convention (y-up, z-backward)."""
     d = depth.copy()
+    if mask.shape[:2] != d.shape[:2]:
+        mask = cv2.resize(
+            mask.astype(np.uint8),
+            (d.shape[1], d.shape[0]),
+            interpolation=cv2.INTER_NEAREST,
+        )
     valid = (mask > 0) & (d > 1e-6)
     vs, us = np.where(valid)
     z = d[vs, us].astype(np.float64).reshape(-1)

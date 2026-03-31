@@ -6,14 +6,16 @@ Sub-steps
 2. Track 6-DoF object pose via FoundationPose  (object)
 
 The SMPL alignment script (``align_smpl.py``) is called directly as a
-subprocess since it's a standalone script. FoundationPose runs inside a
-Docker container via ``foundationpose/run_video_pose.sh``.
+subprocess since it's a standalone script. FoundationPose is dispatched via
+``foundationpose/run_video_pose.sh`` and can run either inside Docker or via
+an explicitly provided Python interpreter from a dedicated environment.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -80,6 +82,8 @@ class DepthAlignBackend:
                 track_refine_iter=params.track_refine_iter,
                 smooth_poses=params.smooth_object_poses,
                 auto_scale_search=params.auto_scale_search,
+                foundationpose_python=params.foundationpose_python,
+                host_python=sys.executable,
             )
 
             # Load tracked poses (already converted to OpenGL by run_video_pose.sh)
@@ -162,7 +166,7 @@ class DepthAlignBackend:
             raise FileNotFoundError(f"Alignment script not found: {script}")
 
         cmd = [
-            "python", script,
+            sys.executable, script,
             "--smpl-params-file", config.smpl_params_file,
             "--smpl-model-path", config.smpl_model_path,
             "--smpl-model-type", config.smpl_model_type,
@@ -212,8 +216,10 @@ class DepthAlignBackend:
         track_refine_iter: int = 10,
         smooth_poses: bool = True,
         auto_scale_search: bool = False,
+        foundationpose_python: str = "",
+        host_python: str = "python",
     ) -> None:
-        """Run FoundationPose Docker pipeline (script co-located in this directory)."""
+        """Run FoundationPose via the helper script co-located in this directory."""
         script = os.path.join(
             os.path.dirname(__file__), "foundationpose", "run_video_pose.sh"
         )
@@ -230,6 +236,10 @@ class DepthAlignBackend:
             "--est-refine-iter", str(est_refine_iter),
             "--track-refine-iter", str(track_refine_iter),
         ]
+        if foundationpose_python:
+            cmd.extend(["--foundationpose-python", foundationpose_python])
+        if host_python:
+            cmd.extend(["--host-python", host_python])
         if smooth_poses:
             cmd.append("--smooth-poses")
         if not auto_scale_search:

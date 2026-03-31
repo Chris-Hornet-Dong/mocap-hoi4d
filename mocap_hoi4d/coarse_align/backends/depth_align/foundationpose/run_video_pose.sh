@@ -11,6 +11,8 @@ IMAGE_NAME="foundationpose"
 MOCAP_HOI4D_DIR="${MOCAP_HOI4D_DIR_DEFAULT}"
 PROJECT_ROOT="${PROJECT_ROOT_DEFAULT}"
 FOUNDATIONPOSE_DIR="${FOUNDATIONPOSE_DIR_DEFAULT}"
+FOUNDATIONPOSE_PYTHON=""
+HOST_PYTHON="python"
 
 MESH_FILE=""
 DEPTH_DIR=""
@@ -59,6 +61,11 @@ Optional:
   --image-name          Docker image name (default: foundationpose)
   --mocap-hoi4d-dir     Path to mocap_hoi4d directory
   --foundationpose-dir  Path to cloned FoundationPose directory
+  --foundationpose-python
+                        Python executable from a dedicated FoundationPose env.
+                        If set, run locally instead of via Docker.
+  --host-python         Python executable for mocap_hoi4d helper scripts
+                        on the host (default: python)
   --scene-name          Name under output-dir for generated scene (default: scene_from_video)
   --est-refine-iter     FoundationPose registration refine iters (default: 5)
   --track-refine-iter   FoundationPose tracking refine iters (default: 2)
@@ -85,6 +92,7 @@ Example:
     --mesh-file /home/me/outputs/obj/mesh.ply \
     --depth-dir /home/me/outputs/video/depth \
     --mask-dir /home/me/outputs/video/masks/object \
+    --foundationpose-python /home/me/miniconda3/envs/foundationpose/bin/python \
     --frames-dir /home/me/outputs/video/masks/frames \
     --output-dir /home/me/outputs/video/foundationpose
 EOF
@@ -112,6 +120,10 @@ while [[ $# -gt 0 ]]; do
       MOCAP_HOI4D_DIR="$2"; shift 2 ;;
     --foundationpose-dir)
       FOUNDATIONPOSE_DIR="$2"; shift 2 ;;
+    --foundationpose-python)
+      FOUNDATIONPOSE_PYTHON="$2"; shift 2 ;;
+    --host-python)
+      HOST_PYTHON="$2"; shift 2 ;;
     --scene-name)
       SCENE_NAME="$2"; shift 2 ;;
     --est-refine-iter)
@@ -182,6 +194,12 @@ fi
 if [[ -n "$VIDEO_PATH" ]]; then
   VIDEO_PATH="$(resolve_path "$VIDEO_PATH")"
 fi
+if [[ -n "$FOUNDATIONPOSE_PYTHON" ]]; then
+  FOUNDATIONPOSE_PYTHON="$(resolve_path "$FOUNDATIONPOSE_PYTHON")"
+fi
+if [[ -n "$HOST_PYTHON" && "$HOST_PYTHON" == /* ]]; then
+  HOST_PYTHON="$(resolve_path "$HOST_PYTHON")"
+fi
 
 [[ -f "$MESH_FILE" ]] || { echo "mesh file not found: $MESH_FILE" >&2; exit 1; }
 [[ -d "$DEPTH_DIR" ]] || { echo "depth dir not found: $DEPTH_DIR" >&2; exit 1; }
@@ -189,6 +207,14 @@ fi
 [[ -d "$MOCAP_HOI4D_DIR" ]] || { echo "mocap_hoi4d dir not found: $MOCAP_HOI4D_DIR" >&2; exit 1; }
 [[ -d "$FOUNDATIONPOSE_DIR" ]] || { echo "FoundationPose dir not found: $FOUNDATIONPOSE_DIR" >&2; exit 1; }
 [[ -f "$FOUNDATIONPOSE_DIR/run_demo.py" ]] || { echo "run_demo.py not found under: $FOUNDATIONPOSE_DIR" >&2; exit 1; }
+if [[ -n "$FOUNDATIONPOSE_PYTHON" && ! -f "$FOUNDATIONPOSE_PYTHON" ]]; then
+  echo "foundationpose python not found: $FOUNDATIONPOSE_PYTHON" >&2
+  exit 1
+fi
+if [[ -n "$HOST_PYTHON" && "$HOST_PYTHON" == /* && ! -f "$HOST_PYTHON" ]]; then
+  echo "host python not found: $HOST_PYTHON" >&2
+  exit 1
+fi
 if [[ -n "$FRAMES_DIR" && ! -d "$FRAMES_DIR" ]]; then
   echo "frames dir not found: $FRAMES_DIR" >&2
   exit 1
@@ -200,7 +226,132 @@ fi
 
 mkdir -p "$OUTPUT_DIR"
 
-echo "[run_video_pose] Preparing FoundationPose input scene and running docker image: $IMAGE_NAME"
+FP_ENV_DIR=""
+FP_TORCH_LIB_DIR=""
+FP_CUDA_HOME=""
+
+if [[ -n "$FOUNDATIONPOSE_PYTHON" ]]; then
+  FP_ENV_DIR="$(cd "$(dirname "$FOUNDATIONPOSE_PYTHON")/.." && pwd)"
+  for d in "$FP_ENV_DIR"/lib/python*/site-packages/torch/lib; do
+    if [[ -d "$d" ]]; then
+      FP_TORCH_LIB_DIR="$d"
+      break
+    fi
+  done
+  if [[ -z "$FP_TORCH_LIB_DIR" ]]; then
+    echo "torch/lib not found under FoundationPose env: $FP_ENV_DIR" >&2
+    exit 1
+  fi
+
+  if [[ -n "${CUDA_HOME:-}" && -d "${CUDA_HOME:-}" ]]; then
+    FP_CUDA_HOME="${CUDA_HOME}"
+  elif [[ -d /usr/local/cuda-11.8 ]]; then
+    FP_CUDA_HOME="/usr/local/cuda-11.8"
+  elif [[ -d /usr/local/cuda ]]; then
+    FP_CUDA_HOME="/usr/local/cuda"
+  fi
+fi
+
+run_foundationpose_python() {
+  local path_value="$PATH"
+  local ld_value="$FP_ENV_DIR/lib:$FP_TORCH_LIB_DIR:${LD_LIBRARY_PATH:-}"
+  local env_args=(
+    "PATH=$path_value"
+    "LD_LIBRARY_PATH=$ld_value"
+    "MPLCONFIGDIR=/tmp/matplotlib"
+    "TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-8.9}"
+  )
+
+  if [[ -n "$FP_CUDA_HOME" ]]; then
+    path_value="$FP_CUDA_HOME/bin:$path_value"
+    ld_value="$FP_CUDA_HOME/lib64:$ld_value"
+    env_args=(
+      "PATH=$path_value"
+      "LD_LIBRARY_PATH=$ld_value"
+      "MPLCONFIGDIR=/tmp/matplotlib"
+      "TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-8.9}"
+      "CUDA_HOME=$FP_CUDA_HOME"
+    )
+  fi
+
+  env "${env_args[@]}" "$FOUNDATIONPOSE_PYTHON" "$@"
+}
+
+echo "[run_video_pose] Preparing FoundationPose input scene"
+
+if [[ ! -f "$OUTPUT_DIR/$SCENE_NAME/done" ]]; then
+  echo "Prepare scene"
+  "$HOST_PYTHON" "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/prepare_video_pose_scene.py" \
+    --mesh-file "$MESH_FILE" \
+    --depth-dir "$DEPTH_DIR" \
+    --mask-dir "$MASK_DIR" \
+    --output-dir "$OUTPUT_DIR" \
+    --scene-name "$SCENE_NAME" \
+    --object-id "$OBJECT_ID" \
+    --frames-dir "$FRAMES_DIR" \
+    --video-path "$VIDEO_PATH"
+  touch "$OUTPUT_DIR/$SCENE_NAME/done"
+else
+  echo "Scene already prepared."
+fi
+
+if [[ -n "$FOUNDATIONPOSE_PYTHON" ]]; then
+  echo "[run_video_pose] Running FoundationPose via local python: $FOUNDATIONPOSE_PYTHON"
+
+  MESH_FILE_FOR_FP="$MESH_FILE"
+  if [[ "$AUTO_SCALE_SEARCH" == "1" ]]; then
+    run_foundationpose_python \
+      "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/auto_tune_mesh_scale.py" \
+      --mesh-file "$MESH_FILE" \
+      --scene-dir "$OUTPUT_DIR/$SCENE_NAME" \
+      --output-mesh "$OUTPUT_DIR/mesh_autoscaled.ply" \
+      --output-json "$OUTPUT_DIR/mesh_autoscaled.json" \
+      --est-refine-iter "$EST_REFINE_ITER" \
+      --scale-min "$SCALE_MIN" \
+      --scale-max "$SCALE_MAX" \
+      --scale-steps "$SCALE_STEPS"
+    MESH_FILE_FOR_FP="$OUTPUT_DIR/mesh_autoscaled.ply"
+  fi
+
+  (
+    cd "$FOUNDATIONPOSE_DIR"
+    run_foundationpose_python \
+      run_demo.py \
+      --mesh_file "$MESH_FILE_FOR_FP" \
+      --test_scene_dir "$OUTPUT_DIR/$SCENE_NAME" \
+      --est_refine_iter "$EST_REFINE_ITER" \
+      --track_refine_iter "$TRACK_REFINE_ITER" \
+      --debug "$DEBUG_LEVEL" \
+      --debug_dir "$OUTPUT_DIR/debug"
+  )
+
+  "$HOST_PYTHON" "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/convert_poses_opencv_to_opengl.py" \
+    --input-dir "$OUTPUT_DIR/debug/ob_in_cam" \
+    --output-dir "$OUTPUT_DIR/debug/ob_in_cam_gl"
+
+  POSE_DIR_FOR_VIS="$OUTPUT_DIR/debug/ob_in_cam_gl"
+  if [[ "$SMOOTH_POSES" == "1" ]]; then
+    "$HOST_PYTHON" "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/smooth_pose_sequence.py" \
+      --input-dir "$OUTPUT_DIR/debug/ob_in_cam_gl" \
+      --output-dir "$OUTPUT_DIR/debug/ob_in_cam_gl_smoothed" \
+      --method "$SMOOTH_METHOD" \
+      --window-size "$SMOOTH_WINDOW_SIZE" \
+      --alpha-trans "$SMOOTH_ALPHA_TRANS" \
+      --alpha-rot "$SMOOTH_ALPHA_ROT"
+    POSE_DIR_FOR_VIS="$OUTPUT_DIR/debug/ob_in_cam_gl_smoothed"
+  fi
+
+  "$HOST_PYTHON" "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/export_posed_meshes.py" \
+    --mesh-file "$MESH_FILE_FOR_FP" \
+    --pose-dir "$POSE_DIR_FOR_VIS" \
+    --output-dir "$OUTPUT_DIR/posed_meshes"
+
+  echo "[run_video_pose] Done. Poses (OpenCV): $OUTPUT_DIR/debug/ob_in_cam"
+  echo "[run_video_pose] Done. Poses (OpenGL): $POSE_DIR_FOR_VIS"
+  echo "[run_video_pose] Done. Posed meshes: $OUTPUT_DIR/posed_meshes"
+  echo "[run_video_pose] Mesh used for pose: $MESH_FILE_FOR_FP"
+else
+  echo "[run_video_pose] Running docker image: $IMAGE_NAME"
 
 DOCKER_MOUNTS=(
   -v "$PROJECT_ROOT:$PROJECT_ROOT"
@@ -294,6 +445,7 @@ echo '[run_video_pose] Done. Poses (OpenGL): \$POSE_DIR_FOR_VIS'
 echo '[run_video_pose] Done. Posed meshes: $OUTPUT_DIR/posed_meshes'
 echo '[run_video_pose] Mesh used for pose: \$MESH_FILE_FOR_FP'
 "
+fi
 
 # ---- Determine MESH_FILE_FOR_FP and POSE_DIR_FOR_VIS on the host ----
 MESH_FILE_FOR_FP="$MESH_FILE"
@@ -308,7 +460,7 @@ fi
 
 # ---- Visualization using pyrender (runs on host, not in Docker) ----
 echo "[run_video_pose] Rendering overlay frames with pyrender ..."
-python "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/render_pose_track_vis.py" \
+"$HOST_PYTHON" "$MOCAP_HOI4D_DIR/coarse_align/backends/depth_align/foundationpose/render_pose_track_vis.py" \
   --mesh-file "$MESH_FILE_FOR_FP" \
   --scene-dir "$OUTPUT_DIR/$SCENE_NAME" \
   --pose-dir "$POSE_DIR_FOR_VIS" \
@@ -324,4 +476,3 @@ if command -v ffmpeg >/dev/null 2>&1; then
 else
   echo '[run_video_pose] WARNING: ffmpeg not found on host, skipping mp4 export.'
 fi
-

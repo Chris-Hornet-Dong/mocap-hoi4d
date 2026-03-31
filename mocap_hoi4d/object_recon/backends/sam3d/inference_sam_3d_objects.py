@@ -5,6 +5,7 @@ import os
 os.environ["CUDA_HOME"] = os.environ["CONDA_PREFIX"]
 os.environ["LIDRA_SKIP_INIT"] = "true"
 
+import inspect
 import sys
 from typing import Union, Optional, List, Callable
 import numpy as np
@@ -25,10 +26,13 @@ from copy import deepcopy
 from kaolin.visualize import IpyTurntableVisualizer
 from kaolin.render.camera import Camera, CameraExtrinsics, PinholeIntrinsics
 import builtins
-from pytorch3d.transforms import quaternion_multiply, quaternion_invert
+from pytorch3d.transforms import Transform3d, quaternion_multiply, quaternion_invert
 
 import sam3d_objects  # REMARK(Pierre) : do not remove this import
-from sam3d_objects.pipeline.inference_pipeline_pointmap import InferencePipelinePointMap
+from sam3d_objects.pipeline.inference_pipeline_pointmap import (
+    InferencePipelinePointMap,
+    camera_to_pytorch3d_camera,
+)
 from sam3d_objects.model.backbone.tdfy_dit.utils import render_utils
 
 from sam3d_objects.utils.visualization import SceneVisualizer
@@ -107,19 +111,48 @@ class Inference:
         intrinsics=None,
     ) -> dict:
         image = self.merge_mask_to_rgba(image, mask)
-        return self._pipeline.run(
-            image,
-            None,
-            seed,
+        run_sig = inspect.signature(self._pipeline.run)
+        common_kwargs = dict(
             stage1_only=False,
             with_mesh_postprocess=False,
             with_texture_baking=False,
             with_layout_postprocess=False,
             use_vertex_color=True,
             stage1_inference_steps=None,
-            pointmap=None,
-            pointmap_cv=pointmap_cv,
-            intrinsics=intrinsics,
+        )
+
+        # Older sam3d-objects builds accepted OpenCV pointmaps directly.
+        if "pointmap_cv" in run_sig.parameters:
+            return self._pipeline.run(
+                image,
+                None,
+                seed,
+                pointmap=None,
+                pointmap_cv=pointmap_cv,
+                intrinsics=intrinsics,
+                **common_kwargs,
+            )
+
+        pointmap = None
+        if pointmap_cv is not None:
+            pointmap = pointmap_cv
+            if not isinstance(pointmap, torch.Tensor):
+                pointmap = torch.as_tensor(pointmap)
+            pointmap = pointmap.to(self._pipeline.device)
+            # Newer sam3d-objects expects pointmaps in PyTorch3D camera space.
+            camera_convention_transform = (
+                Transform3d()
+                .rotate(camera_to_pytorch3d_camera(device=self._pipeline.device).rotation)
+                .to(self._pipeline.device)
+            )
+            pointmap = camera_convention_transform.transform_points(pointmap)
+
+        return self._pipeline.run(
+            image,
+            None,
+            seed,
+            pointmap=pointmap,
+            **common_kwargs,
         )
 
 

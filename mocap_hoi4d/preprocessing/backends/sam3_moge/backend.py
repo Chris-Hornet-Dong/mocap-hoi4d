@@ -67,8 +67,12 @@ class Sam3MogeBackend:
         # Step 2: Run SAM3 segmentation
         from .sam3_masks import run_sam3_masks
 
+        sam3_checkpoint = (
+            os.path.expanduser(params.sam3_checkpoint)
+            if params.sam3_checkpoint else None
+        )
         run_sam3_masks(
-            checkpoint=os.path.expanduser(params.sam3_checkpoint),
+            checkpoint=sam3_checkpoint,
             video_path=config.video_path,
             output_dir=masks_dir,
             human_prompt=params.human_prompt,
@@ -78,7 +82,11 @@ class Sam3MogeBackend:
         # Step 3: Run MoGe depth estimation
         from .moge_depths import MoGe2Inference
 
-        moge = MoGe2Inference(path=os.path.expanduser(params.moge_checkpoint))
+        moge_checkpoint = (
+            os.path.expanduser(params.moge_checkpoint)
+            if params.moge_checkpoint else "Ruicheng/moge-2-vitl-normal"
+        )
+        moge = MoGe2Inference(path=moge_checkpoint)
         moge.get_video_depths(
             video_path=config.video_path,
             output_dir=depth_dir,

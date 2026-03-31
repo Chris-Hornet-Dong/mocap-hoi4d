@@ -1,5 +1,5 @@
 import os
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import cv2
 import matplotlib.pyplot as plt
@@ -7,9 +7,10 @@ import numpy as np
 import torch
 
 from sam_3d_body import load_sam_3d_body, load_sam_3d_body_hf, SAM3DBodyEstimator
-from sam_3d_body.metadata.mhr70 import pose_info as mhr70_pose_info
 from sam_3d_body.visualization.renderer import Renderer
-from sam_3d_body.visualization.skeleton_visualizer import SkeletonVisualizer
+
+if TYPE_CHECKING:
+    from sam_3d_body.visualization.skeleton_visualizer import SkeletonVisualizer
 
 LIGHT_BLUE = (0.65098039, 0.74117647, 0.85882353)
 
@@ -53,6 +54,18 @@ def setup_sam_3d_body(
         model, model_cfg = load_sam_3d_body(checkpoint_path=ckpt_path, device=device, mhr_path=mhr_path)
     else:
         model, model_cfg = load_sam_3d_body_hf(model_path, device=device)
+
+    # SAM-3D-Body may initialize its backbone in bf16/fp16 for inference.
+    # The MHR pose-corrective path uses sparse CUDA ops that are not implemented
+    # for bf16 on this stack, so keep the wrapper in fp32 for stability.
+    model = model.float()
+    if hasattr(model, "backbone_dtype"):
+        model.backbone_dtype = torch.float32
+    if hasattr(model_cfg, "defrost"):
+        model_cfg.defrost()
+        if hasattr(model_cfg, "TRAIN") and "USE_FP16" in model_cfg.TRAIN:
+            model_cfg.TRAIN.USE_FP16 = False
+        model_cfg.freeze()
 
     # Initialize optional components
     human_detector, human_segmentor, fov_estimator = None, None, None
@@ -100,13 +113,16 @@ def setup_sam_3d_body(
 
 def setup_visualizer():
     """Set up skeleton visualizer with MHR70 pose info"""
+    from sam_3d_body.metadata.mhr70 import pose_info as mhr70_pose_info
+    from sam_3d_body.visualization.skeleton_visualizer import SkeletonVisualizer
+
     visualizer = SkeletonVisualizer(line_width=2, radius=5)
     visualizer.set_pose_meta(mhr70_pose_info)
     return visualizer
 
 
 def visualize_2d_results(
-    img_cv2: np.ndarray, outputs: List[Dict[str, Any]], visualizer: SkeletonVisualizer
+    img_cv2: np.ndarray, outputs: List[Dict[str, Any]], visualizer: "SkeletonVisualizer"
 ) -> List[np.ndarray]:
     """Visualize 2D keypoints and bounding boxes"""
     results = []

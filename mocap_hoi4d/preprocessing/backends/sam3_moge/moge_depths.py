@@ -36,7 +36,10 @@ class MoGe2Inference:
 
     @staticmethod
     def _load_model(path: str, device: Any):
-        from moge.model.v2 import MoGeModel
+        try:
+            from moge.model.v2 import MoGeModel
+        except ModuleNotFoundError:
+            from moge.model.v1 import MoGeModel
         return MoGeModel.from_pretrained(path).to(device)
 
     def process_image(self, img: torch.Tensor, fov_x: float | None = None) -> dict:

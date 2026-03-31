@@ -18,6 +18,55 @@ import torch
 import trimesh
 
 
+def _simplify_mesh_with_open3d(
+    mesh: trimesh.Trimesh,
+    target_faces: int,
+) -> trimesh.Trimesh:
+    """Fallback mesh decimation when trimesh's fast_simplification extra is absent."""
+    import open3d as o3d
+
+    o3d_mesh = o3d.geometry.TriangleMesh(
+        vertices=o3d.utility.Vector3dVector(np.asarray(mesh.vertices)),
+        triangles=o3d.utility.Vector3iVector(np.asarray(mesh.faces)),
+    )
+    simplified = o3d_mesh.simplify_quadric_decimation(
+        target_number_of_triangles=int(target_faces)
+    )
+    simplified.remove_degenerate_triangles()
+    simplified.remove_duplicated_triangles()
+    simplified.remove_duplicated_vertices()
+    simplified.remove_non_manifold_edges()
+
+    return trimesh.Trimesh(
+        vertices=np.asarray(simplified.vertices).copy(),
+        faces=np.asarray(simplified.triangles).copy(),
+        process=False,
+    )
+
+
+def _mesh_to_sdf_with_open3d(
+    mesh: trimesh.Trimesh,
+    query_pts: np.ndarray,
+) -> np.ndarray:
+    """Compute signed distances with Open3D when mesh_to_sdf is unavailable."""
+    import open3d as o3d
+
+    legacy_mesh = o3d.geometry.TriangleMesh(
+        vertices=o3d.utility.Vector3dVector(np.asarray(mesh.vertices)),
+        triangles=o3d.utility.Vector3iVector(np.asarray(mesh.faces)),
+    )
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(legacy_mesh))
+
+    chunk_size = 262144
+    sdf_chunks: list[np.ndarray] = []
+    for start in range(0, len(query_pts), chunk_size):
+        stop = min(start + chunk_size, len(query_pts))
+        query = o3d.core.Tensor(query_pts[start:stop], dtype=o3d.core.Dtype.Float32)
+        sdf_chunks.append(scene.compute_signed_distance(query).numpy())
+    return np.concatenate(sdf_chunks, axis=0)
+
+
 # ---------------------------------------------------------------------------
 # Contact region extraction
 # ---------------------------------------------------------------------------
@@ -455,7 +504,13 @@ def simplify_object_mesh(
     print(f"[simplify] Object mesh has {n_verts} verts / {len(obj_mesh.faces)} faces; "
           f"simplifying to ~{max_vertices} verts (target {target_faces} faces) ...")
 
-    simplified = obj_mesh.simplify_quadric_decimation(face_count=target_faces)
+    try:
+        simplified = obj_mesh.simplify_quadric_decimation(face_count=target_faces)
+    except ModuleNotFoundError as exc:
+        if exc.name != "fast_simplification":
+            raise
+        print("[simplify] fast_simplification not installed; falling back to open3d")
+        simplified = _simplify_mesh_with_open3d(obj_mesh, target_faces)
 
     print(f"[simplify] Result: {len(simplified.vertices)} verts / "
           f"{len(simplified.faces)} faces")
@@ -513,8 +568,6 @@ def build_object_sdf_grid(
         grid_scale: (3,) float32 — the size of the grid in world units
             (max_corner - min_corner).
     """
-    import mesh_to_sdf
-
     verts_np = np.asarray(mesh.vertices, dtype=np.float64)
     bb_min = verts_np.min(axis=0) - padding
     bb_max = verts_np.max(axis=0) + padding
@@ -525,12 +578,20 @@ def build_object_sdf_grid(
     query_pts = np.stack([gx, gy, gz], axis=-1).reshape(-1, 3).astype(np.float32)
 
     # Compute SDF at each grid point
-    sdf_values = mesh_to_sdf.mesh_to_sdf(
-        mesh,
-        query_pts,
-        surface_point_method="scan",
-        sign_method="normal",
-    )
+    try:
+        import mesh_to_sdf
+    except ModuleNotFoundError as exc:
+        if exc.name != "mesh_to_sdf":
+            raise
+        print("[SDF] mesh_to_sdf not installed; falling back to open3d")
+        sdf_values = _mesh_to_sdf_with_open3d(mesh, query_pts)
+    else:
+        sdf_values = mesh_to_sdf.mesh_to_sdf(
+            mesh,
+            query_pts,
+            surface_point_method="scan",
+            sign_method="normal",
+        )
 
     # mesh_to_sdf convention: negative = inside, positive = outside
     # This is already the standard SDF convention — no sign flip needed.

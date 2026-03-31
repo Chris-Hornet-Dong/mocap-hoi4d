@@ -35,6 +35,26 @@ class Sam3MogeParams:
     preextracted_frames_dir: Optional[str] = None
 
 
+@dataclass
+class GdinoSam2MogeParams:
+    """Parameters specific to the ``gdino_sam2_moge`` backend.
+
+    Uses GroundingDINO + SAM2 for mask generation (via subprocess in the
+    ``track4world`` conda env) and MoGe for depth estimation (in-process).
+    """
+
+    conda_env: str = "track4world"
+    human_prompt: str = "person."
+    object_prompt: str = "chair."
+    box_threshold: float = 0.25
+    text_threshold: float = 0.25
+    sam2_checkpoint: str = ""
+    sam2_config: str = "configs/sam2.1/sam2.1_hiera_l.yaml"
+    grounding_model_name: str = "IDEA-Research/grounding-dino-base"
+    moge_checkpoint: str = ""
+    preextracted_frames_dir: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -55,6 +75,7 @@ class PreprocessingConfig:
 
     # ── Backend-specific params ────────────────────────────────────────
     sam3_moge: Sam3MogeParams = field(default_factory=Sam3MogeParams)
+    gdino_sam2_moge: GdinoSam2MogeParams = field(default_factory=GdinoSam2MogeParams)
 
 
 # ---------------------------------------------------------------------------

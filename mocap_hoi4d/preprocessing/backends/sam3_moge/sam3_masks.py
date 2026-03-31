@@ -308,7 +308,7 @@ def create_preview_video(
 # ── Top-level mask extraction function ────────────────────────────────────
 
 def run_sam3_masks(
-    checkpoint: str,
+    checkpoint: str | None,
     video_path: str,
     output_dir: str,
     human_prompt: str,

@@ -75,6 +75,33 @@ class DepthAlignParams:
     track_refine_iter: int = 10
     smooth_object_poses: bool = True
     auto_scale_search: bool = False
+    foundationpose_python: str = ""
+
+
+@dataclass
+class Track4WorldParams:
+    """Parameters specific to the ``track4world`` coarse alignment backend.
+
+    Uses Track4World 4D reconstruction (via subprocess in ``track4world``
+    conda env) + ICP/Chamfer object alignment.  Human alignment reuses
+    the depth-based approach from the ``depth_align`` backend.
+    """
+
+    conda_env: str = "track4world"
+    track4world_dir: str = "~/work/Track4World"
+    ckpt_path: str = ""
+    mode: str = "3d_efep"
+    image_size: int = 640
+    max_frames: int = 1000
+
+    # Object alignment
+    n_obj_sample: int = 5000
+    icp_threshold: float = 0.05
+    chamfer_max_iter: int = 500
+
+    # Human alignment (reuses align_smpl.py from depth_align)
+    align_iters: int = 200
+    align_lr: float = 0.005
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +134,7 @@ class CoarseAlignConfig:
 
     # ── Backend-specific params ────────────────────────────────────────
     depth_align: DepthAlignParams = field(default_factory=DepthAlignParams)
+    track4world: Track4WorldParams = field(default_factory=Track4WorldParams)
 
 
 # ---------------------------------------------------------------------------

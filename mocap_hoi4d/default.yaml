@@ -34,6 +34,18 @@ preprocessing:
     object_obj_id: 0
     preextracted_frames_dir: null
 
+  gdino_sam2_moge:
+    conda_env: track4world
+    human_prompt: "person."
+    object_prompt: "chair."
+    box_threshold: 0.25
+    text_threshold: 0.25
+    sam2_checkpoint: ""
+    sam2_config: "configs/sam2.1/sam2.1_hiera_l.yaml"
+    grounding_model_name: "IDEA-Research/grounding-dino-base"
+    moge_checkpoint: ""
+    preextracted_frames_dir: null
+
 # ── Human Reconstruction ────────────────────────────────────────────
 human_recon:
   backend: sam3d_mhr
@@ -63,7 +75,13 @@ object_recon:
     frame_index: 0
     object_id: 0
 
-  hy3d: {}
+  hy3d:
+    gemini_api_key: ""
+    gemini_model: "gemini-3-pro-image-preview"
+    hunyuan3d_model: "tencent/Hunyuan3D-2.1"
+    rembg_session: "bria-rmbg"
+    frame_index: 0
+    inpaint_prompt: ""
 
 # ── Coarse Alignment ───────────────────────────────────────────────
 coarse_align:
@@ -92,6 +110,20 @@ coarse_align:
     track_refine_iter: 10
     smooth_object_poses: true
     auto_scale_search: false
+    foundationpose_python: ""
+
+  track4world:
+    conda_env: track4world
+    track4world_dir: "~/work/Track4World"
+    ckpt_path: ""
+    mode: "3d_efep"
+    image_size: 640
+    max_frames: 1000
+    n_obj_sample: 5000
+    icp_threshold: 0.05
+    chamfer_max_iter: 500
+    align_iters: 200
+    align_lr: 0.005
 
 # ── Contact Optimization ───────────────────────────────────────────
 contact_opt:
@@ -100,6 +132,12 @@ contact_opt:
   # Contact annotation meshes
   human_contact_mesh: ""
   object_contact_mesh: ""
+  auto_object_contact_mesh:
+    enabled: true
+    icp_threshold: 0.15
+    icp_max_iter: 200
+    output_subdir: contact_annotation
+    output_suffix: -canonical-autogen
 
   default:
     num_iters: 300
